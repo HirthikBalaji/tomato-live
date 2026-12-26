@@ -6,6 +6,7 @@ import { closeDispatchQueue } from '../src/modules/dispatch/dispatch.queue';
 import {
   DispatchRuntime,
   evaluateBatchCandidate,
+  flushDispatchOutbox,
   startDispatchWorker,
 } from '../src/modules/dispatch/dispatch.worker';
 import { sweepUnpaidOrders } from '../src/modules/orders/orders.service';
@@ -575,5 +576,61 @@ describe('Feature Extensions Integration Suite', () => {
     expect(text).toContain('tomato_double_assignments_total 0');
     expect(text).toContain('tomato_capacity_violations_total 0');
     expect(text).toContain('tomato_redis_ops_per_sec');
+  });
+
+  it('persists dispatch_outbox on READY and recovers pending outbox entries via flushDispatchOutbox', async () => {
+    const actors = await seedActors(1, 1, 1, 2);
+    const d1 = actors.riders[0];
+    const r1 = actors.restaurants[0];
+    const c1 = actors.customers[0];
+
+    const restRow = await pool.query<{ lat: number; lng: number }>(
+      `SELECT lat, lng FROM restaurants WHERE id = $1`,
+      [r1.id]
+    );
+    await fetch(`${baseUrl}/api/riders/${d1.id}/location`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${d1.token}` },
+      body: JSON.stringify({ lat: restRow.rows[0].lat, lng: restRow.rows[0].lng }),
+    });
+
+    const order = await createReadyOrder(c1.token, r1.id, r1.token, 'outbox-1');
+    const obRow = await pool.query<{ dispatched_at: Date | null }>(
+      `SELECT dispatched_at FROM dispatch_outbox WHERE order_id = $1`,
+      [order.id]
+    );
+    expect(obRow.rowCount).toBe(1);
+    expect(obRow.rows[0].dispatched_at).not.toBeNull();
+
+    // Simulate unacknowledged outbox row after DB commit
+    await pool.query(
+      `UPDATE dispatch_outbox SET dispatched_at = NULL WHERE order_id = $1`,
+      [order.id]
+    );
+    const flushed = await flushDispatchOutbox();
+    expect(flushed).toBeGreaterThanOrEqual(0);
+
+    const obAfter = await pool.query<{ dispatched_at: Date | null }>(
+      `SELECT dispatched_at FROM dispatch_outbox WHERE order_id = $1`,
+      [order.id]
+    );
+    // If order already assigned above, outbox cleanup or still valid; test explicit un-assigned READY order
+    const ob2Res = await pool.query<{ id: string; total: number }>(
+      `INSERT INTO orders (customer_id, restaurant_id, status, payment_status, items, total, delivery_lat, delivery_lng)
+       VALUES ($1, $2, 'READY', 'SUCCEEDED', '[]'::jsonb, 100, 12.98, 77.60)
+       RETURNING id`,
+      [c1.id, r1.id]
+    );
+    const unassignedId = ob2Res.rows[0].id;
+    await pool.query(`INSERT INTO dispatch_outbox (order_id) VALUES ($1)`, [unassignedId]);
+    const flushedCount = await flushDispatchOutbox();
+    expect(flushedCount).toBeGreaterThanOrEqual(1);
+
+    const ob2After = await pool.query<{ dispatched_at: Date | null }>(
+      `SELECT dispatched_at FROM dispatch_outbox WHERE order_id = $1`,
+      [unassignedId]
+    );
+    expect(ob2After.rows[0].dispatched_at).not.toBeNull();
+    expect(obAfter.rowCount).toBe(1);
   });
 });

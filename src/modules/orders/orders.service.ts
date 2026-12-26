@@ -337,6 +337,7 @@ export async function transitionOrderStatus(params: {
 }) {
   let releasedRiderId: string | null = null;
   let shouldEnqueueDispatch = false;
+  let outboxId: number | null = null;
   let jitDelayMs: number | null = null;
 
   const updatedOrder = await withTxRetry(async (client) => {
@@ -546,6 +547,16 @@ export async function transitionOrderStatus(params: {
       }
     }
 
+    if (to === 'READY') {
+      const obRes = await client.query<{ id: number }>(
+        `INSERT INTO dispatch_outbox (order_id, event_type)
+         VALUES ($1, 'dispatch_ready')
+         RETURNING id`,
+        [order.id]
+      );
+      outboxId = obRes.rows[0]?.id ?? null;
+    }
+
     await client.query(
       `INSERT INTO order_events (order_id, from_status, to_status, actor_id, actor_role, metadata)
        VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
@@ -611,7 +622,18 @@ export async function transitionOrderStatus(params: {
   });
 
   if (shouldEnqueueDispatch) {
-    await enqueueOrderDispatch(updatedOrder.id);
+    try {
+      await enqueueOrderDispatch(updatedOrder.id);
+      if (outboxId !== null) {
+        await pool
+          .query(`UPDATE dispatch_outbox SET dispatched_at = now() WHERE id = $1`, [
+            outboxId,
+          ])
+          .catch(() => {});
+      }
+    } catch {
+      // Outbox row stays pending (dispatched_at IS NULL) for sweeper recovery
+    }
   }
   if (jitDelayMs !== null) {
     await enqueueJitReady(updatedOrder.id, jitDelayMs);

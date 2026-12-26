@@ -720,12 +720,38 @@ export async function processCapacityFreed(riderId?: string): Promise<number> {
   return res.rows.length;
 }
 
+export async function flushDispatchOutbox(): Promise<number> {
+  const res = await pool.query<{ id: number; order_id: string }>(
+    `SELECT ob.id, ob.order_id
+     FROM dispatch_outbox ob
+     JOIN orders o ON o.id = ob.order_id
+     WHERE ob.dispatched_at IS NULL
+       AND o.status = 'READY'
+       AND o.rider_id IS NULL
+     ORDER BY ob.id ASC
+     LIMIT 100`
+  );
+  let flushed = 0;
+  for (const row of res.rows) {
+    await enqueueOrderDispatch(row.order_id);
+    await pool.query(
+      `UPDATE dispatch_outbox SET dispatched_at = now() WHERE id = $1`,
+      [row.id]
+    );
+    flushed++;
+  }
+  return flushed;
+}
+
 export async function runDispatchSweeperTick(): Promise<void> {
   // 1. Remove riders silent for > 60s
   await sweepOfflineRiders();
 
   // 1b. Auto-cancel stale unpaid PLACED orders past TTL
   await sweepUnpaidOrders();
+
+  // 1c. Flush any transactional outbox dispatch entries not yet acknowledged
+  await flushDispatchOutbox();
 
   // 2. Recover expired PENDING offers
   const expiredRes = await pool.query<{ id: string }>(

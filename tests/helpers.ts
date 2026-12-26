@@ -10,6 +10,7 @@ export async function resetTestState(): Promise<void> {
   await pool.query(`
     TRUNCATE TABLE
       dispatch_exclusions,
+      dispatch_outbox,
       offers,
       payment_events,
       order_events,
