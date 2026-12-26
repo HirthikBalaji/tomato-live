@@ -7,6 +7,8 @@ import { getDispatchQueue } from '../dispatch/dispatch.queue';
 import { getSupportSourceCounts } from '../support/support.routes';
 import { trackingBroker } from '../tracking/tracking.routes';
 import {
+  getRiderActiveZonesSetKey,
+  getRiderZoneGeoKey,
   RIDER_GEO_DEMO_KEY,
   RIDER_GEO_KEY,
   RIDER_LAST_SEEN_DEMO_KEY,
@@ -182,6 +184,38 @@ export async function getPrometheusMetrics(): Promise<string> {
   ];
 
   return `${lines.join('\n')}\n`;
+}
+
+export async function getGeoZoneSummary() {
+  const [realCells, demoCells] = await Promise.all([
+    redis.smembers(getRiderActiveZonesSetKey(false)),
+    redis.smembers(getRiderActiveZonesSetKey(true)),
+  ]);
+  const zones: Array<{ cell_id: string; is_demo: boolean; rider_count: number }> = [];
+  const pipe = redis.pipeline();
+  const keysMeta: Array<{ cellId: string; isDemo: boolean }> = [];
+  for (const c of realCells) {
+    pipe.zcard(getRiderZoneGeoKey(c, false));
+    keysMeta.push({ cellId: c, isDemo: false });
+  }
+  for (const c of demoCells) {
+    pipe.zcard(getRiderZoneGeoKey(c, true));
+    keysMeta.push({ cellId: c, isDemo: true });
+  }
+  const counts = await pipe.exec();
+  if (counts) {
+    for (let i = 0; i < counts.length; i++) {
+      const cnt = Number(counts[i]?.[1] ?? 0);
+      if (cnt > 0) {
+        zones.push({
+          cell_id: keysMeta[i].cellId,
+          is_demo: keysMeta[i].isDemo,
+          rider_count: cnt,
+        });
+      }
+    }
+  }
+  return { zones, zone_sharding_enabled: config.DISPATCH_USE_ZONE_SHARDING };
 }
 
 export async function getOrderDispatchTrace(orderId: string) {

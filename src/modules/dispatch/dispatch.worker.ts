@@ -9,7 +9,11 @@ import {
 } from '../ops/ops.events';
 import { sweepOfflineRiders } from '../riders/riders.service';
 import { haversineMeters, LatLng } from '../tracking/eta.service';
-import { getRiderGeoKey, getRiderLastSeenKey } from '../tracking/pubsub';
+import {
+  getNeighborGeoZoneKeys,
+  getRiderGeoKey,
+  getRiderLastSeenKey,
+} from '../tracking/pubsub';
 import {
   CapacityFreedJob,
   DISPATCH_QUEUE_NAME,
@@ -143,6 +147,47 @@ interface NearbyGeoRider {
   online: boolean;
 }
 
+export async function findNearbyRidersSharded(
+  lat: number,
+  lng: number,
+  radiusMeters: number,
+  isDemo = false
+): Promise<Array<[string, string]>> {
+  const zoneKeys = getNeighborGeoZoneKeys(lat, lng, radiusMeters, isDemo);
+  const pipeline = redis.pipeline();
+  for (const zk of zoneKeys) {
+    pipeline.geosearch(
+      zk,
+      'FROMLONLAT',
+      lng,
+      lat,
+      'BYRADIUS',
+      radiusMeters,
+      'm',
+      'ASC',
+      'WITHDIST'
+    );
+  }
+  const results = await pipeline.exec();
+  const seen = new Map<string, number>();
+  if (results) {
+    for (const entry of results) {
+      if (entry[0] || !Array.isArray(entry[1])) continue;
+      for (const item of entry[1] as Array<[string, string]>) {
+        const id = item[0];
+        const dist = Number(item[1]) || 0;
+        const prev = seen.get(id);
+        if (prev === undefined || dist < prev) {
+          seen.set(id, dist);
+        }
+      }
+    }
+  }
+  return Array.from(seen.entries())
+    .sort((a, b) => a[1] - b[1])
+    .map(([id, dist]) => [id, String(dist)]);
+}
+
 async function findNearbyRidersWithStatus(
   lat: number,
   lng: number,
@@ -151,17 +196,19 @@ async function findNearbyRidersWithStatus(
 ): Promise<NearbyGeoRider[]> {
   const geoKey = getRiderGeoKey(isDemo);
   const lastSeenKey = getRiderLastSeenKey(isDemo);
-  const raw = (await redis.geosearch(
-    geoKey,
-    'FROMLONLAT',
-    lng,
-    lat,
-    'BYRADIUS',
-    radiusMeters,
-    'm',
-    'ASC',
-    'WITHDIST'
-  )) as Array<[string, string]>;
+  const raw = config.DISPATCH_USE_ZONE_SHARDING
+    ? await findNearbyRidersSharded(lat, lng, radiusMeters, isDemo)
+    : ((await redis.geosearch(
+        geoKey,
+        'FROMLONLAT',
+        lng,
+        lat,
+        'BYRADIUS',
+        radiusMeters,
+        'm',
+        'ASC',
+        'WITHDIST'
+      )) as Array<[string, string]>);
 
   if (!raw || raw.length === 0) return [];
 

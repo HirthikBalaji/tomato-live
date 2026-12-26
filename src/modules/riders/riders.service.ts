@@ -13,9 +13,13 @@ import {
   updateRiderSpeedAndGet,
 } from '../tracking/eta.service';
 import {
+  getGeoCellCoords,
+  getRiderActiveZonesSetKey,
   getRiderGeoKey,
   getRiderGeoPosition,
   getRiderLastSeenKey,
+  getRiderZoneGeoKey,
+  getRiderZoneMapKey,
   orderTrackMetaKey,
   publishTrackingEvent,
   RIDER_GEO_DEMO_KEY,
@@ -34,10 +38,21 @@ export async function pingRiderLocation(
 ): Promise<{ ok: true; timestamp: string }> {
   const nowMs = Date.now();
   const timestamp = new Date(nowMs).toISOString();
+  const { cellId } = getGeoCellCoords(lat, lng);
+  const zoneKey = getRiderZoneGeoKey(cellId, isDemo);
+  const zoneMapKey = getRiderZoneMapKey(isDemo);
+  const activeZonesKey = getRiderActiveZonesSetKey(isDemo);
+  const prevCell = await redis.hget(zoneMapKey, riderId);
 
-  // Write ONLY to Redis: GEOADD + last-seen ZSET. Zero Postgres writes per ping.
+  // Write ONLY to Redis: global + sharded zone GEOADD + last-seen ZSET. Zero Postgres writes per ping.
   const pipeline = redis.pipeline();
   pipeline.geoadd(getRiderGeoKey(isDemo), lng, lat, riderId);
+  pipeline.geoadd(zoneKey, lng, lat, riderId);
+  pipeline.sadd(activeZonesKey, cellId);
+  pipeline.hset(zoneMapKey, riderId, cellId);
+  if (prevCell && prevCell !== cellId) {
+    pipeline.zrem(getRiderZoneGeoKey(prevCell, isDemo), riderId);
+  }
   pipeline.zadd(getRiderLastSeenKey(isDemo), nowMs, riderId);
   await pipeline.exec();
 
@@ -503,9 +518,15 @@ export async function setRiderAvailability(
 
   const row = res.rows[0];
   if (availability === 'OFFLINE') {
+    const zoneMapKey = getRiderZoneMapKey(isDemo);
+    const prevCell = await redis.hget(zoneMapKey, riderId);
     const pipeline = redis.pipeline();
     pipeline.zrem(getRiderGeoKey(isDemo), riderId);
     pipeline.zrem(getRiderLastSeenKey(isDemo), riderId);
+    pipeline.hdel(zoneMapKey, riderId);
+    if (prevCell) {
+      pipeline.zrem(getRiderZoneGeoKey(prevCell, isDemo), riderId);
+    }
     await pipeline.exec();
   } else if (availability === 'AVAILABLE' && row.load < row.capacity) {
     await enqueueCapacityFreed(riderId);
@@ -526,13 +547,28 @@ export async function setRiderAvailability(
   };
 }
 
-async function sweepKeyPair(geoKey: string, lastSeenKey: string, cutoff: number): Promise<number> {
+async function sweepKeyPair(
+  geoKey: string,
+  lastSeenKey: string,
+  cutoff: number,
+  isDemo: boolean
+): Promise<number> {
   const staleRiders = await redis.zrangebyscore(lastSeenKey, '-inf', cutoff);
   if (staleRiders.length === 0) return 0;
+
+  const zoneMapKey = getRiderZoneMapKey(isDemo);
+  const cells = await redis.hmget(zoneMapKey, ...staleRiders);
 
   const pipeline = redis.pipeline();
   pipeline.zrem(geoKey, ...staleRiders);
   pipeline.zrem(lastSeenKey, ...staleRiders);
+  pipeline.hdel(zoneMapKey, ...staleRiders);
+  for (let i = 0; i < staleRiders.length; i++) {
+    const c = cells[i];
+    if (c) {
+      pipeline.zrem(getRiderZoneGeoKey(c, isDemo), staleRiders[i]);
+    }
+  }
   await pipeline.exec();
   return staleRiders.length;
 }
@@ -540,8 +576,8 @@ async function sweepKeyPair(geoKey: string, lastSeenKey: string, cutoff: number)
 export async function sweepOfflineRiders(): Promise<number> {
   const cutoff = Date.now() - config.RIDER_OFFLINE_SECONDS * 1000;
   const [realCount, demoCount] = await Promise.all([
-    sweepKeyPair(RIDER_GEO_KEY, RIDER_LAST_SEEN_KEY, cutoff),
-    sweepKeyPair(RIDER_GEO_DEMO_KEY, RIDER_LAST_SEEN_DEMO_KEY, cutoff),
+    sweepKeyPair(RIDER_GEO_KEY, RIDER_LAST_SEEN_KEY, cutoff, false),
+    sweepKeyPair(RIDER_GEO_DEMO_KEY, RIDER_LAST_SEEN_DEMO_KEY, cutoff, true),
   ]);
   return realCount + demoCount;
 }

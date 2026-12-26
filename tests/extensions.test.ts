@@ -6,13 +6,14 @@ import { closeDispatchQueue } from '../src/modules/dispatch/dispatch.queue';
 import {
   DispatchRuntime,
   evaluateBatchCandidate,
+  findNearbyRidersSharded,
   flushDispatchOutbox,
   startDispatchWorker,
 } from '../src/modules/dispatch/dispatch.worker';
 import { sweepUnpaidOrders } from '../src/modules/orders/orders.service';
 import { trackingBroker } from '../src/modules/tracking/tracking.routes';
 import { redis } from '../src/redis/client';
-import { resetTestState, signWebhook } from './helpers';
+import { createAdminActor, resetTestState, signWebhook } from './helpers';
 
 async function waitFor(fn: () => Promise<boolean>, timeoutMs = 8000): Promise<void> {
   const start = Date.now();
@@ -632,5 +633,40 @@ describe('Feature Extensions Integration Suite', () => {
     );
     expect(ob2After.rows[0].dispatched_at).not.toBeNull();
     expect(obAfter.rowCount).toBe(1);
+  });
+
+  it('shards rider locations by spatial grid zone, removes stale zone on move, and queries sharded keys', async () => {
+    const actors = await seedActors(1, 0, 0, 2);
+    const d1 = actors.riders[0];
+    const admin = await createAdminActor();
+
+    // Ping in cell A
+    await fetch(`${baseUrl}/api/riders/${d1.id}/location`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${d1.token}` },
+      body: JSON.stringify({ lat: 12.9716, lng: 77.5946 }),
+    });
+
+    const sharded1 = await findNearbyRidersSharded(12.9716, 77.5946, 5000, false);
+    expect(sharded1.map((r) => r[0])).toContain(d1.id);
+
+    // Move rider far away (>10km, different grid cell) -> previous cell pruned
+    await fetch(`${baseUrl}/api/riders/${d1.id}/location`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${d1.token}` },
+      body: JSON.stringify({ lat: 13.2, lng: 77.8 }),
+    });
+
+    const shardedOld = await findNearbyRidersSharded(12.9716, 77.5946, 5000, false);
+    expect(shardedOld.map((r) => r[0])).not.toContain(d1.id);
+
+    const zonesRes = await fetch(`${baseUrl}/api/admin/zones`, {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(zonesRes.status).toBe(200);
+    const zonesBody = (await zonesRes.json()) as {
+      zones: Array<{ cell_id: string; rider_count: number }>;
+    };
+    expect(zonesBody.zones.some((z) => z.rider_count === 1)).toBe(true);
   });
 });

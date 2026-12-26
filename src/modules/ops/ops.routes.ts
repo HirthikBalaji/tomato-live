@@ -6,6 +6,7 @@ import { authenticate, authenticateSse, requireRole } from '../auth/auth.service
 import { getDemoStatus, startDemoRun, stopDemoRun } from './demo.service';
 import {
   getAdminMetrics,
+  getGeoZoneSummary,
   getOpsSnapshot,
   getOrderDispatchTrace,
   getPrometheusMetrics,
@@ -49,6 +50,18 @@ export async function opsRoutes(app: FastifyInstance) {
       const body = await getPrometheusMetrics();
       return reply.type('text/plain; version=0.0.4; charset=utf-8').send(body);
     }
+  );
+
+  app.get(
+    '/api/admin/zones',
+    {
+      preHandler: [authenticate, requireRole('admin')],
+      schema: {
+        tags: ['ops', 'admin'],
+        summary: 'List active Redis spatial grid zones and rider counts',
+      },
+    },
+    async () => getGeoZoneSummary()
   );
 
   app.get(

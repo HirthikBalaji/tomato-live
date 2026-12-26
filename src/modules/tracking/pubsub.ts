@@ -5,6 +5,7 @@ export const RIDER_GEO_KEY = 'riders:geo';
 export const RIDER_LAST_SEEN_KEY = 'riders:last_seen';
 export const RIDER_GEO_DEMO_KEY = 'riders:geo:demo';
 export const RIDER_LAST_SEEN_DEMO_KEY = 'riders:last_seen:demo';
+export const GEO_CELL_DEGREES = 0.05;
 
 export function getRiderGeoKey(isDemo = false): string {
   return isDemo ? RIDER_GEO_DEMO_KEY : RIDER_GEO_KEY;
@@ -12,6 +13,41 @@ export function getRiderGeoKey(isDemo = false): string {
 
 export function getRiderLastSeenKey(isDemo = false): string {
   return isDemo ? RIDER_LAST_SEEN_DEMO_KEY : RIDER_LAST_SEEN_KEY;
+}
+
+export function getGeoCellCoords(lat: number, lng: number): { cx: number; cy: number; cellId: string } {
+  const cx = Math.floor(lat / GEO_CELL_DEGREES);
+  const cy = Math.floor(lng / GEO_CELL_DEGREES);
+  return { cx, cy, cellId: `${cx}:${cy}` };
+}
+
+export function getRiderZoneGeoKey(cellId: string, isDemo = false): string {
+  return `${getRiderGeoKey(isDemo)}:zone:${cellId}`;
+}
+
+export function getRiderZoneMapKey(isDemo = false): string {
+  return isDemo ? 'riders:zone_map:demo' : 'riders:zone_map';
+}
+
+export function getRiderActiveZonesSetKey(isDemo = false): string {
+  return isDemo ? 'riders:active_zones:demo' : 'riders:active_zones';
+}
+
+export function getNeighborGeoZoneKeys(
+  lat: number,
+  lng: number,
+  radiusMeters: number,
+  isDemo = false
+): string[] {
+  const { cx, cy } = getGeoCellCoords(lat, lng);
+  const span = Math.min(2, Math.max(1, Math.ceil(radiusMeters / 4500)));
+  const keys: string[] = [];
+  for (let dx = -span; dx <= span; dx++) {
+    for (let dy = -span; dy <= span; dy++) {
+      keys.push(getRiderZoneGeoKey(`${cx + dx}:${cy + dy}`, isDemo));
+    }
+  }
+  return keys;
 }
 
 export function orderTrackChannel(orderId: string): string {
