@@ -3,6 +3,7 @@ import { pool, withTxRetry } from '../../db/pool';
 import { AppError } from '../../errors';
 import { redis } from '../../redis/client';
 import { enqueueOfferExpiry } from '../dispatch/dispatch.queue';
+import { publishOpsEventAsync } from '../ops/ops.events';
 import {
   computeEtaSeconds,
   updateRiderSpeedAndGet,
@@ -31,6 +32,14 @@ export async function pingRiderLocation(
   await pipeline.exec();
 
   const smoothedSpeed = await updateRiderSpeedAndGet(riderId, lat, lng, nowMs);
+
+  publishOpsEventAsync({
+    type: 'rider_location',
+    rider_id: riderId,
+    lat,
+    lng,
+    timestamp,
+  });
 
   // Recompute ETA for any active orders tracked in Redis for this rider
   const activeOrderIds = await redis.smembers(riderOrdersKey(riderId));
@@ -281,6 +290,28 @@ export async function acceptRiderOffer(riderId: string, offerId: string) {
         rider_id: riderId,
         location: riderLoc,
         timestamp: new Date().toISOString(),
+      });
+
+      const ts = new Date().toISOString();
+      publishOpsEventAsync({
+        type: 'offer_event',
+        kind: 'accept',
+        offer_id: result.offer_id,
+        order_id: result.order_id,
+        rider_id: riderId,
+        timestamp: ts,
+      });
+      publishOpsEventAsync({
+        type: 'order_status',
+        order_id: result.order_id,
+        status: 'READY',
+        rider_id: riderId,
+        restaurant_lat: result.order.restaurant_lat,
+        restaurant_lng: result.order.restaurant_lng,
+        delivery_lat: result.order.delivery_lat,
+        delivery_lng: result.order.delivery_lng,
+        eta_seconds: eta,
+        timestamp: ts,
       });
     }
 

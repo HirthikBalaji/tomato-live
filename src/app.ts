@@ -7,6 +7,7 @@ import { AppError, registerErrorHandlers } from './errors';
 import { extractBearerToken, verifyToken } from './modules/auth/auth.service';
 import { authRoutes } from './modules/auth/auth.routes';
 import { evalRoutes } from './modules/eval/eval.routes';
+import { opsRoutes } from './modules/ops/ops.routes';
 import { orderRoutes } from './modules/orders/orders.routes';
 import { paymentRoutes } from './modules/payments/payments.routes';
 import { riderRoutes } from './modules/riders/riders.routes';
@@ -53,7 +54,9 @@ export async function buildApp(options?: {
     timeWindow: '1 minute',
     redis,
     allowList: (req) =>
-      req.url === '/health' || req.url.startsWith('/docs'),
+      req.url === '/health' ||
+      req.url === '/ops' ||
+      req.url.startsWith('/docs'),
     keyGenerator: (req) => {
       try {
         const token = extractBearerToken(req, true);
@@ -108,6 +111,7 @@ export async function buildApp(options?: {
   await app.register(riderRoutes);
   await app.register(trackingRoutes);
   await app.register(supportRoutes);
+  await app.register(opsRoutes);
 
   if (config.ENABLE_EVAL_HOOKS) {
     await app.register(evalRoutes);

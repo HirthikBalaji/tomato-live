@@ -1,0 +1,269 @@
+import Redis from 'ioredis';
+import { config } from '../../config';
+import { pool } from '../../db/pool';
+import { AppError } from '../../errors';
+import { createPubSubClient, redis } from '../../redis/client';
+import { getDispatchQueue } from '../dispatch/dispatch.queue';
+import { RIDER_GEO_KEY, RIDER_LAST_SEEN_KEY } from '../tracking/pubsub';
+import {
+  DispatchTraceRound,
+  OPS_EVENTS_CHANNEL,
+  OPS_FEED_KEY,
+  OpsFeedItem,
+} from './ops.events';
+
+export async function getAdminMetrics() {
+  const [
+    statusRes,
+    latencyRes,
+    dupRes,
+    capRes,
+    queueCounts,
+    onlineRiders,
+  ] = await Promise.all([
+    pool.query<{ status: string; count: number }>(
+      `SELECT status, count(*)::int AS count FROM orders GROUP BY status`
+    ),
+    pool.query<{ p50_ms: number; p95_ms: number; sample_count: number }>(
+      `SELECT
+         COALESCE(ROUND(PERCENTILE_CONT(0.5) WITHIN GROUP (
+           ORDER BY GREATEST(0, EXTRACT(EPOCH FROM (f.created_at - o.ready_at)) * 1000)
+         ))::int, 0) AS p50_ms,
+         COALESCE(ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (
+           ORDER BY GREATEST(0, EXTRACT(EPOCH FROM (f.created_at - o.ready_at)) * 1000)
+         ))::int, 0) AS p95_ms,
+         count(*)::int AS sample_count
+       FROM (
+         SELECT DISTINCT ON (order_id) order_id, created_at
+         FROM offers
+         ORDER BY order_id, created_at ASC
+       ) f
+       JOIN orders o ON o.id = f.order_id
+       WHERE o.ready_at IS NOT NULL`
+    ),
+    pool.query<{ cnt: number }>(
+      `SELECT count(*)::int AS cnt
+       FROM (
+         SELECT order_id
+         FROM offers
+         WHERE status IN ('PENDING', 'ACCEPTED')
+         GROUP BY order_id
+         HAVING count(*) > 1
+       ) sub`
+    ),
+    pool.query<{ cnt: number }>(
+      `SELECT count(*)::int AS cnt
+       FROM (
+         SELECT r.id
+         FROM riders r
+         LEFT JOIN offers f
+           ON f.rider_id = r.id
+           AND f.status IN ('PENDING', 'ACCEPTED')
+           AND f.capacity_released = false
+         GROUP BY r.id, r.capacity, r.load
+         HAVING r.load < 0 OR r.load > r.capacity OR count(f.id) > r.capacity
+       ) sub`
+    ),
+    getDispatchQueue().getJobCounts('waiting', 'active', 'delayed'),
+    redis.zcount(
+      RIDER_LAST_SEEN_KEY,
+      Date.now() - config.RIDER_OFFLINE_SECONDS * 1000,
+      '+inf'
+    ),
+  ]);
+
+  const ordersByStatus: Record<string, number> = {
+    PLACED: 0,
+    ACCEPTED: 0,
+    READY: 0,
+    PICKED_UP: 0,
+    DELIVERED: 0,
+    CANCELLED: 0,
+  };
+  for (const row of statusRes.rows) {
+    ordersByStatus[row.status] = row.count;
+  }
+
+  const latRow = latencyRes.rows[0] ?? { p50_ms: 0, p95_ms: 0, sample_count: 0 };
+
+  return {
+    orders_by_status: ordersByStatus,
+    online_riders: onlineRiders,
+    queue_depth: {
+      waiting: queueCounts.waiting ?? 0,
+      active: queueCounts.active ?? 0,
+      delayed: queueCounts.delayed ?? 0,
+      total:
+        (queueCounts.waiting ?? 0) +
+        (queueCounts.active ?? 0) +
+        (queueCounts.delayed ?? 0),
+    },
+    time_to_offer: {
+      p50_ms: latRow.p50_ms,
+      p95_ms: latRow.p95_ms,
+      sample_count: latRow.sample_count,
+    },
+    double_assignments: dupRes.rows[0]?.cnt ?? 0,
+    capacity_violations: capRes.rows[0]?.cnt ?? 0,
+    timestamp: new Date().toISOString(),
+  };
+}
+
+export async function getOrderDispatchTrace(orderId: string) {
+  const orderRes = await pool.query<{ id: string; status: string }>(
+    `SELECT id, status FROM orders WHERE id = $1`,
+    [orderId]
+  );
+  if (orderRes.rowCount === 0) {
+    throw new AppError(404, 'ORDER_NOT_FOUND', 'Order not found');
+  }
+
+  const rawRounds = await redis.lrange(`dispatch:trace:${orderId}`, 0, -1);
+  const rounds = rawRounds.map((raw, idx) => {
+    const parsed = JSON.parse(raw) as DispatchTraceRound;
+    return {
+      round: idx + 1,
+      ...parsed,
+    };
+  });
+
+  return {
+    order_id: orderId,
+    status: orderRes.rows[0].status,
+    rounds,
+  };
+}
+
+export async function getOpsSnapshot() {
+  const cutoffMs = Date.now() - config.RIDER_OFFLINE_SECONDS * 1000;
+  const [restaurantsRes, ridersRes, ordersRes, onlineIds, rawFeed, metrics] =
+    await Promise.all([
+      pool.query<{ id: string; name: string; lat: number; lng: number }>(
+        `SELECT id, name, lat, lng FROM restaurants ORDER BY created_at DESC LIMIT 200`
+      ),
+      pool.query<{ id: string; name: string; load: number; capacity: number }>(
+        `SELECT id, name, load, capacity FROM riders`
+      ),
+      pool.query<{
+        id: string;
+        status: string;
+        restaurant_id: string;
+        rider_id: string | null;
+        delivery_lat: number;
+        delivery_lng: number;
+        restaurant_lat: number;
+        restaurant_lng: number;
+        eta_seconds: number | null;
+        total: number;
+      }>(
+        `SELECT o.id, o.status, o.restaurant_id, o.rider_id,
+                o.delivery_lat, o.delivery_lng,
+                r.lat AS restaurant_lat, r.lng AS restaurant_lng,
+                o.eta_seconds, o.total
+         FROM orders o
+         JOIN restaurants r ON r.id = o.restaurant_id
+         ORDER BY o.placed_at DESC
+         LIMIT 250`
+      ),
+      redis.zrangebyscore(RIDER_LAST_SEEN_KEY, cutoffMs, '+inf'),
+      redis.lrange(OPS_FEED_KEY, 0, 49),
+      getAdminMetrics(),
+    ]);
+
+  const riderMetaMap = new Map(ridersRes.rows.map((r) => [r.id, r]));
+  const onlineRiders: Array<{
+    id: string;
+    name: string;
+    lat: number;
+    lng: number;
+    load: number;
+    capacity: number;
+  }> = [];
+
+  if (onlineIds.length > 0) {
+    const positions = await redis.geopos(RIDER_GEO_KEY, ...onlineIds);
+    for (let i = 0; i < onlineIds.length; i++) {
+      const id = onlineIds[i];
+      const pos = positions[i];
+      if (!pos || pos[0] === null || pos[1] === null) continue;
+      const meta = riderMetaMap.get(id);
+      onlineRiders.push({
+        id,
+        name: meta?.name ?? id.slice(0, 8),
+        lng: Number(pos[0]),
+        lat: Number(pos[1]),
+        load: meta?.load ?? 0,
+        capacity: meta?.capacity ?? 2,
+      });
+    }
+  }
+
+  const feed: OpsFeedItem[] = rawFeed
+    .map((item) => {
+      try {
+        return JSON.parse(item) as OpsFeedItem;
+      } catch {
+        return null;
+      }
+    })
+    .filter((x): x is OpsFeedItem => x !== null);
+
+  return {
+    type: 'snapshot',
+    restaurants: restaurantsRes.rows,
+    riders: onlineRiders,
+    orders: ordersRes.rows,
+    feed,
+    metrics,
+    timestamp: new Date().toISOString(),
+  };
+}
+
+type OpsListener = (payload: string) => void;
+
+class OpsStreamBroker {
+  private sub: Redis | null = null;
+  private listeners = new Set<OpsListener>();
+
+  private ensureClient(): Redis {
+    if (!this.sub) {
+      this.sub = createPubSubClient();
+      this.sub.on('message', (_channel: string, message: string) => {
+        for (const fn of this.listeners) {
+          try {
+            fn(message);
+          } catch {
+            // ignore closed stream write
+          }
+        }
+      });
+    }
+    return this.sub;
+  }
+
+  async subscribe(listener: OpsListener): Promise<() => Promise<void>> {
+    const client = this.ensureClient();
+    const first = this.listeners.size === 0;
+    this.listeners.add(listener);
+    if (first) {
+      await client.subscribe(OPS_EVENTS_CHANNEL);
+    }
+
+    return async () => {
+      this.listeners.delete(listener);
+      if (this.listeners.size === 0 && this.sub) {
+        await this.sub.unsubscribe(OPS_EVENTS_CHANNEL).catch(() => {});
+      }
+    };
+  }
+
+  async close(): Promise<void> {
+    this.listeners.clear();
+    if (this.sub) {
+      await this.sub.quit().catch(() => {});
+      this.sub = null;
+    }
+  }
+}
+
+export const opsStreamBroker = new OpsStreamBroker();

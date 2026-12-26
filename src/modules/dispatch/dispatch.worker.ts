@@ -2,6 +2,11 @@ import { Worker, Job } from 'bullmq';
 import { config, getOfferTtlMs } from '../../config';
 import { pool, withTxRetry } from '../../db/pool';
 import { createBullConnection, redis } from '../../redis/client';
+import {
+  DispatchTraceCandidate,
+  publishOpsEventAsync,
+  recordDispatchTraceAsync,
+} from '../ops/ops.events';
 import { sweepOfflineRiders } from '../riders/riders.service';
 import { haversineMeters, LatLng } from '../tracking/eta.service';
 import { RIDER_GEO_KEY, RIDER_LAST_SEEN_KEY } from '../tracking/pubsub';
@@ -67,12 +72,78 @@ export async function isSurgeCondition(onlineRiderIds: string[]): Promise<boolea
   return waitingCount > freeRiders;
 }
 
-async function rankCandidates(
-  nearbyRiderIds: string[],
+interface NearbyGeoRider {
+  riderId: string;
+  distMeters: number;
+  online: boolean;
+}
+
+async function findNearbyRidersWithStatus(
+  lat: number,
+  lng: number,
+  radiusMeters: number
+): Promise<NearbyGeoRider[]> {
+  const raw = (await redis.geosearch(
+    RIDER_GEO_KEY,
+    'FROMLONLAT',
+    lng,
+    lat,
+    'BYRADIUS',
+    radiusMeters,
+    'm',
+    'ASC',
+    'WITHDIST'
+  )) as Array<[string, string]>;
+
+  if (!raw || raw.length === 0) return [];
+
+  const cutoffMs = Date.now() - config.RIDER_OFFLINE_SECONDS * 1000;
+  const pipeline = redis.pipeline();
+  for (const [riderId] of raw) {
+    pipeline.zscore(RIDER_LAST_SEEN_KEY, riderId);
+  }
+  const scores = await pipeline.exec();
+
+  const out: NearbyGeoRider[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const riderId = raw[i][0];
+    const distMeters = Number(raw[i][1]) || 0;
+    const scoreRes = scores?.[i];
+    const scoreStr = scoreRes && !scoreRes[0] ? (scoreRes[1] as string | null) : null;
+    const online = scoreStr !== null && Number(scoreStr) >= cutoffMs;
+    out.push({ riderId, distMeters, online });
+  }
+  return out;
+}
+
+async function rankCandidatesWithTrace(
+  nearbyRiders: NearbyGeoRider[],
+  excludedSet: Set<string>,
   orderPickup: LatLng,
   orderDrop: LatLng
-): Promise<string[]> {
-  if (nearbyRiderIds.length === 0) return [];
+): Promise<{
+  candidates: string[];
+  riderMetaMap: Map<string, { load: number; capacity: number }>;
+  preSkipReasons: Map<string, DispatchTraceCandidate['reason']>;
+}> {
+  const preSkipReasons = new Map<string, DispatchTraceCandidate['reason']>();
+  const eligibleGeoIds: string[] = [];
+
+  for (const r of nearbyRiders) {
+    if (!r.online) {
+      preSkipReasons.set(r.riderId, 'offline');
+      continue;
+    }
+    if (excludedSet.has(r.riderId)) {
+      preSkipReasons.set(r.riderId, 'excluded');
+      continue;
+    }
+    eligibleGeoIds.push(r.riderId);
+  }
+
+  if (eligibleGeoIds.length === 0) {
+    return { candidates: [], riderMetaMap: new Map(), preSkipReasons };
+  }
 
   const ridersRes = await pool.query<{
     id: string;
@@ -81,12 +152,16 @@ async function rankCandidates(
   }>(
     `SELECT id, load, capacity
      FROM riders
-     WHERE id = ANY($1::uuid[]) AND load < capacity`,
-    [nearbyRiderIds]
+     WHERE id = ANY($1::uuid[])`,
+    [eligibleGeoIds]
   );
 
-  const riderMap = new Map(ridersRes.rows.map((r) => [r.id, r]));
-  const loadedIds = ridersRes.rows.filter((r) => r.load > 0).map((r) => r.id);
+  const riderMetaMap = new Map(
+    ridersRes.rows.map((r) => [r.id, { load: r.load, capacity: r.capacity }])
+  );
+  const loadedIds = ridersRes.rows
+    .filter((r) => r.load > 0 && r.load < r.capacity)
+    .map((r) => r.id);
 
   const activeByRider = new Map<
     string,
@@ -124,9 +199,12 @@ async function rankCandidates(
   const idleTier: string[] = [];
   const batchTier: string[] = [];
 
-  for (const rid of nearbyRiderIds) {
-    const rider = riderMap.get(rid);
-    if (!rider) continue;
+  for (const rid of eligibleGeoIds) {
+    const rider = riderMetaMap.get(rid);
+    if (!rider || rider.load >= rider.capacity) {
+      preSkipReasons.set(rid, 'at_capacity');
+      continue;
+    }
     if (rider.load === 0) {
       idleTier.push(rid);
       continue;
@@ -140,10 +218,16 @@ async function rankCandidates(
       );
     if (compatible) {
       batchTier.push(rid);
+    } else {
+      preSkipReasons.set(rid, 'not_batch_compatible');
     }
   }
 
-  return [...idleTier, ...batchTier];
+  return {
+    candidates: [...idleTier, ...batchTier],
+    riderMetaMap,
+    preSkipReasons,
+  };
 }
 
 export async function findNearbyOnlineRiders(
@@ -151,37 +235,8 @@ export async function findNearbyOnlineRiders(
   lng: number,
   radiusMeters: number
 ): Promise<string[]> {
-  const raw = (await redis.geosearch(
-    RIDER_GEO_KEY,
-    'FROMLONLAT',
-    lng,
-    lat,
-    'BYRADIUS',
-    radiusMeters,
-    'm',
-    'ASC',
-    'WITHDIST'
-  )) as Array<[string, string]>;
-
-  if (!raw || raw.length === 0) return [];
-
-  const cutoffMs = Date.now() - config.RIDER_OFFLINE_SECONDS * 1000;
-  const pipeline = redis.pipeline();
-  for (const [riderId] of raw) {
-    pipeline.zscore(RIDER_LAST_SEEN_KEY, riderId);
-  }
-  const scores = await pipeline.exec();
-
-  const onlineIds: string[] = [];
-  for (let i = 0; i < raw.length; i++) {
-    const riderId = raw[i][0];
-    const scoreRes = scores?.[i];
-    const scoreStr = scoreRes && !scoreRes[0] ? (scoreRes[1] as string | null) : null;
-    if (scoreStr !== null && Number(scoreStr) >= cutoffMs) {
-      onlineIds.push(riderId);
-    }
-  }
-  return onlineIds;
+  const rows = await findNearbyRidersWithStatus(lat, lng, radiusMeters);
+  return rows.filter((r) => r.online).map((r) => r.riderId);
 }
 
 export async function dispatchOrder(orderId: string): Promise<string | null> {
@@ -221,35 +276,39 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
   const excludedSet = new Set(exclRes.rows.map((r) => r.rider_id));
 
   // Normal search radius; widen to surge radius when waiting orders outnumber free riders
-  const normalRiders = await findNearbyOnlineRiders(
+  const normalRaw = await findNearbyRidersWithStatus(
     orderInfo.restaurant_lat,
     orderInfo.restaurant_lng,
     config.DISPATCH_RADIUS_METERS
   );
-  const surge = await isSurgeCondition(normalRiders);
+  const normalOnlineIds = normalRaw.filter((r) => r.online).map((r) => r.riderId);
+  const surge = await isSurgeCondition(normalOnlineIds);
   const searchRadius = surge
     ? config.DISPATCH_SURGE_RADIUS_METERS
     : config.DISPATCH_RADIUS_METERS;
 
-  const nearbyRiders =
+  const nearbyRaw =
     searchRadius === config.DISPATCH_RADIUS_METERS
-      ? normalRiders
-      : await findNearbyOnlineRiders(
+      ? normalRaw
+      : await findNearbyRidersWithStatus(
           orderInfo.restaurant_lat,
           orderInfo.restaurant_lng,
           searchRadius
         );
 
-  const unexcluded = nearbyRiders.filter((rid) => !excludedSet.has(rid));
-  const candidates = await rankCandidates(
-    unexcluded,
-    { lat: orderInfo.restaurant_lat, lng: orderInfo.restaurant_lng },
-    { lat: orderInfo.delivery_lat, lng: orderInfo.delivery_lng }
-  );
+  const { candidates, riderMetaMap, preSkipReasons } =
+    await rankCandidatesWithTrace(
+      nearbyRaw,
+      excludedSet,
+      { lat: orderInfo.restaurant_lat, lng: orderInfo.restaurant_lng },
+      { lat: orderInfo.delivery_lat, lng: orderInfo.delivery_lng }
+    );
   const ttlMs = getOfferTtlMs();
   const ttlSeconds = ttlMs / 1000;
 
   let createdOffer: { id: string; riderId: string } | null = null;
+  const raceSkippedIds = new Set<string>();
+  let skippedTrace = false;
 
   if (candidates.length > 0) {
     try {
@@ -269,7 +328,7 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
           lockedOrder.status !== 'READY' ||
           lockedOrder.rider_id !== null
         ) {
-          return { offer: null };
+          return { offer: null, skippedAll: true };
         }
 
         const pendingRes = await client.query(
@@ -277,7 +336,7 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
           [orderId]
         );
         if ((pendingRes.rowCount ?? 0) > 0) {
-          return { offer: null };
+          return { offer: null, skippedAll: true };
         }
 
         for (const riderId of candidates) {
@@ -289,6 +348,7 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
             [riderId]
           );
           if (reserveRes.rowCount === 0) {
+            raceSkippedIds.add(riderId);
             continue;
           }
 
@@ -307,6 +367,7 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
           );
           return {
             offer: { id: offerRes.rows[0].id, riderId },
+            skippedAll: false,
           };
         }
 
@@ -318,10 +379,11 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
            WHERE id = $1`,
           [orderId]
         );
-        return { offer: null };
+        return { offer: null, skippedAll: false };
       });
 
       createdOffer = txOut.offer;
+      skippedTrace = txOut.skippedAll;
     } catch (err: unknown) {
       // Partial unique index violation means another worker created a PENDING offer concurrently
       if (
@@ -343,7 +405,55 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
     );
   }
 
+  if (!skippedTrace) {
+    const traceCandidates: DispatchTraceCandidate[] = nearbyRaw
+      .slice(0, 50)
+      .map((geo) => {
+        const meta = riderMetaMap.get(geo.riderId);
+        if (createdOffer && createdOffer.riderId === geo.riderId) {
+          return {
+            rider_id: geo.riderId,
+            distance_m: Math.round(geo.distMeters),
+            load: meta?.load ?? null,
+            capacity: meta?.capacity ?? null,
+            outcome: 'chosen',
+            reason: 'chosen',
+          };
+        }
+        let reason: DispatchTraceCandidate['reason'] =
+          preSkipReasons.get(geo.riderId) ?? 'lower_priority';
+        if (raceSkippedIds.has(geo.riderId)) {
+          reason = 'capacity_race';
+        }
+        return {
+          rider_id: geo.riderId,
+          distance_m: Math.round(geo.distMeters),
+          load: meta?.load ?? null,
+          capacity: meta?.capacity ?? null,
+          outcome: 'skipped',
+          reason,
+        };
+      });
+
+    recordDispatchTraceAsync(orderId, {
+      timestamp: new Date().toISOString(),
+      surge,
+      radius_m: searchRadius,
+      chosen_rider_id: createdOffer?.riderId ?? null,
+      offer_id: createdOffer?.id ?? null,
+      candidates: traceCandidates,
+    });
+  }
+
   if (createdOffer) {
+    publishOpsEventAsync({
+      type: 'offer_event',
+      kind: 'offer',
+      offer_id: createdOffer.id,
+      order_id: orderId,
+      rider_id: createdOffer.riderId,
+      timestamp: new Date().toISOString(),
+    });
     await enqueueOfferExpiry(createdOffer.id, orderId, ttlMs + 100);
     return createdOffer.id;
   }
@@ -421,6 +531,7 @@ export async function expireOffer(offerId: string): Promise<boolean> {
       expired: true,
       recheckMs: 0,
       orderId,
+      riderId: offer.rider_id,
       orderReady: Boolean(order && order.status === 'READY' && order.rider_id === null),
     };
   });
@@ -430,8 +541,18 @@ export async function expireOffer(offerId: string): Promise<boolean> {
     return false;
   }
 
-  if (outcome.expired && outcome.orderId && outcome.orderReady) {
-    await enqueueOrderDispatch(outcome.orderId);
+  if (outcome.expired && outcome.orderId) {
+    publishOpsEventAsync({
+      type: 'offer_event',
+      kind: 'expiry',
+      offer_id: offerId,
+      order_id: outcome.orderId,
+      rider_id: outcome.riderId,
+      timestamp: new Date().toISOString(),
+    });
+    if (outcome.orderReady) {
+      await enqueueOrderDispatch(outcome.orderId);
+    }
   }
 
   return outcome.expired;

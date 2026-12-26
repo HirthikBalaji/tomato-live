@@ -1,0 +1,163 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import { authenticate, authenticateSse, requireRole } from '../auth/auth.service';
+import { getDemoStatus, startDemoRun, stopDemoRun } from './demo.service';
+import {
+  getAdminMetrics,
+  getOpsSnapshot,
+  getOrderDispatchTrace,
+  opsStreamBroker,
+} from './ops.service';
+
+const orderTraceParamsSchema = z.object({
+  id: z.string().uuid(),
+});
+
+export async function opsRoutes(app: FastifyInstance) {
+  app.addHook('onClose', async () => {
+    await stopDemoRun();
+    await opsStreamBroker.close();
+  });
+
+  app.get(
+    '/ops',
+    {
+      schema: {
+        tags: ['ops'],
+        summary: 'Serve live operations dashboard (Leaflet + OpenStreetMap + SSE)',
+      },
+    },
+    async (_req, reply) => {
+      const htmlPath = path.resolve(process.cwd(), 'public', 'ops.html');
+      const html = fs.readFileSync(htmlPath, 'utf8');
+      return reply.type('text/html; charset=utf-8').send(html);
+    }
+  );
+
+  app.get(
+    '/api/admin/metrics',
+    {
+      preHandler: [authenticate, requireRole('admin')],
+      schema: {
+        tags: ['ops', 'admin'],
+        summary: 'Admin metrics: orders by status, online riders, queue depth, time-to-offer p50/p95, invariants',
+      },
+    },
+    async () => {
+      return getAdminMetrics();
+    }
+  );
+
+  app.get(
+    '/api/admin/orders/:id/dispatch-trace',
+    {
+      preHandler: [authenticate, requireRole('admin')],
+      schema: {
+        tags: ['ops', 'admin'],
+        summary: 'Get dispatch round timeline with candidates, distance, load, and skip/choice reasons',
+      },
+    },
+    async (req) => {
+      const { id } = orderTraceParamsSchema.parse(req.params);
+      return getOrderDispatchTrace(id);
+    }
+  );
+
+  app.post(
+    '/api/admin/demo/start',
+    {
+      preHandler: [authenticate, requireRole('admin')],
+      schema: {
+        tags: ['ops', 'admin'],
+        summary: 'Start a self-stopping 20-rider / 30-order demo simulation (single concurrent run)',
+      },
+    },
+    async (_req, reply) => {
+      const status = await startDemoRun(app);
+      return reply.status(202).send(status);
+    }
+  );
+
+  app.get(
+    '/api/admin/demo/status',
+    {
+      preHandler: [authenticate, requireRole('admin')],
+      schema: {
+        tags: ['ops', 'admin'],
+        summary: 'Get current demo run status',
+      },
+    },
+    async () => {
+      return getDemoStatus();
+    }
+  );
+
+  app.get(
+    '/api/admin/ops/stream',
+    {
+      preHandler: [authenticateSse, requireRole('admin')],
+      schema: {
+        tags: ['ops', 'admin'],
+        summary: 'Admin SSE stream for live riders, orders, offer/accept/expiry feed, and metrics',
+      },
+    },
+    async (req, reply) => {
+      const snapshot = await getOpsSnapshot();
+
+      reply.hijack();
+      reply.raw.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+
+      const writeSse = (eventName: string, data: unknown) => {
+        if (reply.raw.writableEnded) return;
+        reply.raw.write(`event: ${eventName}\n`);
+        reply.raw.write(`data: ${JSON.stringify(data)}\n\n`);
+      };
+
+      const unsubscribe = await opsStreamBroker.subscribe((rawMsg) => {
+        try {
+          const parsed = JSON.parse(rawMsg) as { type?: string };
+          writeSse(parsed.type ?? 'message', parsed);
+        } catch {
+          // ignore malformed event
+        }
+      });
+
+      writeSse('snapshot', snapshot);
+
+      const metricsTimer = setInterval(async () => {
+        try {
+          const metrics = await getAdminMetrics();
+          writeSse('metrics', { type: 'metrics', metrics });
+        } catch {
+          // ignore transient metrics error
+        }
+      }, 3000);
+
+      const heartbeatTimer = setInterval(() => {
+        writeSse('heartbeat', {
+          type: 'heartbeat',
+          timestamp: new Date().toISOString(),
+        });
+      }, 15000);
+
+      let cleaned = false;
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        clearInterval(metricsTimer);
+        clearInterval(heartbeatTimer);
+        unsubscribe().catch(() => {});
+      };
+
+      req.raw.on('close', cleanup);
+      reply.raw.on('close', cleanup);
+    }
+  );
+}

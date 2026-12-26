@@ -4,6 +4,7 @@ import { pool, withTxRetry } from '../../db/pool';
 import { AppError } from '../../errors';
 import { UserRole } from '../auth/auth.service';
 import { enqueueCapacityFreed, enqueueOrderDispatch } from '../dispatch/dispatch.queue';
+import { publishOpsEventAsync } from '../ops/ops.events';
 import { computeEtaSeconds, getRiderSpeedKmh } from '../tracking/eta.service';
 import {
   clearRiderOrderTracking,
@@ -237,13 +238,28 @@ export async function createOrderIdempotent(params: {
   });
 
   if (txResult.created) {
+    const ts = new Date().toISOString();
     await publishTrackingEvent({
       type: 'status',
       order_id: txResult.order.id,
       status: txResult.order.status,
       eta_seconds: txResult.order.eta_seconds,
       rider_id: null,
-      timestamp: new Date().toISOString(),
+      timestamp: ts,
+    });
+    publishOpsEventAsync({
+      type: 'order_status',
+      order_id: txResult.order.id,
+      status: txResult.order.status,
+      restaurant_id: txResult.order.restaurant_id,
+      rider_id: null,
+      restaurant_lat: txResult.order.restaurant_lat,
+      restaurant_lng: txResult.order.restaurant_lng,
+      delivery_lat: txResult.order.delivery_lat,
+      delivery_lng: txResult.order.delivery_lng,
+      eta_seconds: txResult.order.eta_seconds,
+      total: txResult.order.total,
+      timestamp: ts,
     });
   }
 
@@ -530,6 +546,7 @@ export async function transitionOrderStatus(params: {
     ? await getRiderGeoPosition(updatedOrder.rider_id)
     : null;
 
+  const statusTs = new Date().toISOString();
   await publishTrackingEvent({
     type: 'status',
     order_id: updatedOrder.id,
@@ -537,7 +554,22 @@ export async function transitionOrderStatus(params: {
     eta_seconds: updatedOrder.eta_seconds,
     rider_id: updatedOrder.rider_id,
     location: riderPos,
-    timestamp: new Date().toISOString(),
+    timestamp: statusTs,
+  });
+
+  publishOpsEventAsync({
+    type: 'order_status',
+    order_id: updatedOrder.id,
+    status: updatedOrder.status,
+    restaurant_id: updatedOrder.restaurant_id,
+    rider_id: updatedOrder.rider_id,
+    restaurant_lat: updatedOrder.restaurant_lat,
+    restaurant_lng: updatedOrder.restaurant_lng,
+    delivery_lat: updatedOrder.delivery_lat,
+    delivery_lng: updatedOrder.delivery_lng,
+    eta_seconds: updatedOrder.eta_seconds,
+    total: updatedOrder.total,
+    timestamp: statusTs,
   });
 
   if (shouldEnqueueDispatch) {

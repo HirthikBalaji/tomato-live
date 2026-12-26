@@ -176,6 +176,13 @@ ADMIN_TOKEN=$(curl -s -X POST http://localhost:3000/api/auth/login \
 
 curl -s http://localhost:3000/api/admin/delayed-orders \
   -H "Authorization: Bearer $ADMIN_TOKEN"
+
+# Live Ops Console (Leaflet + OpenStreetMap + SSE)
+# Open http://localhost:3000/ops in a browser and log in with ADMIN_EMAIL / ADMIN_PASSWORD
+curl -s http://localhost:3000/api/admin/metrics \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+curl -s http://localhost:3000/api/admin/orders/$ORDER_ID/dispatch-trace \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
 ---
