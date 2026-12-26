@@ -31,12 +31,32 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  retries = 3
+): Promise<Response> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= retries; attempt++) {
+    try {
+      return await fetch(url, init);
+    } catch (err) {
+      lastErr = err;
+      if (attempt < retries) {
+        await sleep(150 * attempt);
+      }
+    }
+  }
+  throw lastErr;
+}
+
 async function main() {
   const totalOrders = Number(process.env.SIM_ORDERS ?? 300);
   const numRiders = Number(process.env.SIM_RIDERS ?? 100);
   const durationMs = Number(process.env.SIM_DURATION_MS ?? 120_000);
   const spawnWindowMs = Math.min(durationMs - 15_000, Math.floor(durationMs * 0.75));
   const externalBaseUrl = process.env.SIM_BASE_URL;
+  const runTag = crypto.randomBytes(4).toString('hex');
 
   let baseUrl = externalBaseUrl ?? '';
   let localStop: (() => Promise<void>) | null = null;
@@ -112,6 +132,7 @@ async function main() {
     let lng = center.lng + (Math.floor(idx / 10) - 4.5) * 0.0025;
     const activeOrderIds = new Set<string>();
     const inFlightOrders = new Set<string>();
+    const deliveringPromises = new Set<Promise<void>>();
 
     const pingOnce = async () => {
       lat += (Math.random() - 0.5) * 0.0012;
@@ -148,14 +169,19 @@ async function main() {
             const body = (await res.json()) as {
               offers: Array<{ offer_id: string; order_id: string }>;
             };
-            if (body.offers.length + activeOrderIds.size > rider.capacity) {
-              // Note: offers array only includes pending; activeOrderIds excludes pending until accepted,
-              // so count unique union of pending + active
-              const union = new Set([
+            const countPendingAndActive = () =>
+              new Set([
                 ...activeOrderIds,
                 ...body.offers.map((o) => o.order_id),
-              ]);
-              if (union.size > rider.capacity) {
+              ]).size;
+
+            if (countPendingAndActive() > rider.capacity) {
+              // Wait for any in-flight DELIVERED HTTP responses so a server-committed delivery
+              // that triggered a new offer isn't double-counted on the client before its reply arrives.
+              if (deliveringPromises.size > 0) {
+                await Promise.allSettled([...deliveringPromises]);
+              }
+              if (countPendingAndActive() > rider.capacity) {
                 capacityViolationsApi++;
               }
             }
@@ -174,7 +200,7 @@ async function main() {
               if (inFlightOrders.has(offer.order_id)) continue;
               inFlightOrders.add(offer.order_id);
 
-              const acceptRes = await fetch(
+              const acceptRes = await fetchWithRetry(
                 `${baseUrl}/api/riders/${rider.id}/offers/${offer.offer_id}/accept`,
                 {
                   method: 'POST',
@@ -184,6 +210,9 @@ async function main() {
 
               if (acceptRes.ok) {
                 activeOrderIds.add(offer.order_id);
+                if (activeOrderIds.size > rider.capacity && deliveringPromises.size > 0) {
+                  await Promise.allSettled([...deliveringPromises]);
+                }
                 if (activeOrderIds.size > rider.capacity) {
                   capacityViolationsApi++;
                 }
@@ -199,7 +228,7 @@ async function main() {
                 (async () => {
                   try {
                     await sleep(400 + Math.floor(Math.random() * 600));
-                    const pickRes = await fetch(
+                    const pickRes = await fetchWithRetry(
                       `${baseUrl}/api/orders/${offer.order_id}/status`,
                       {
                         method: 'POST',
@@ -213,20 +242,28 @@ async function main() {
                     if (!pickRes.ok) return;
 
                     await sleep(800 + Math.floor(Math.random() * 1200));
-                    const delRes = await fetch(
-                      `${baseUrl}/api/orders/${offer.order_id}/status`,
-                      {
-                        method: 'POST',
-                        headers: {
-                          'Content-Type': 'application/json',
-                          Authorization: `Bearer ${rider.token}`,
-                        },
-                        body: JSON.stringify({ status: 'DELIVERED' }),
+                    const deliverPromise = (async () => {
+                      const delRes = await fetchWithRetry(
+                        `${baseUrl}/api/orders/${offer.order_id}/status`,
+                        {
+                          method: 'POST',
+                          headers: {
+                            'Content-Type': 'application/json',
+                            Authorization: `Bearer ${rider.token}`,
+                          },
+                          body: JSON.stringify({ status: 'DELIVERED' }),
+                        }
+                      );
+                      if (delRes.ok) {
+                        activeOrderIds.delete(offer.order_id);
+                        deliveredOrders.add(offer.order_id);
                       }
-                    );
-                    if (delRes.ok) {
-                      activeOrderIds.delete(offer.order_id);
-                      deliveredOrders.add(offer.order_id);
+                    })();
+                    deliveringPromises.add(deliverPromise);
+                    try {
+                      await deliverPromise;
+                    } finally {
+                      deliveringPromises.delete(deliverPromise);
                     }
                   } catch {
                     // ignore transient shutdown errors
@@ -259,12 +296,12 @@ async function main() {
     const restaurant = actors.restaurants[i % actors.restaurants.length];
 
     const task = (async () => {
-      const orderRes = await fetch(`${baseUrl}/api/orders`, {
+      const orderRes = await fetchWithRetry(`${baseUrl}/api/orders`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${customer.token}`,
-          'Idempotency-Key': `sim-order-${i}`,
+          'Idempotency-Key': `sim-${runTag}-order-${i}`,
         },
         body: JSON.stringify({
           restaurant_id: restaurant.id,
@@ -283,11 +320,11 @@ async function main() {
       createdOrders.push(order.id);
 
       const payBody = JSON.stringify({
-        id: `sim_pay_${i}`,
+        id: `sim_pay_${runTag}_${i}`,
         type: 'payment.succeeded',
         data: { order_id: order.id, amount: order.total },
       });
-      await fetch(`${baseUrl}/api/payments/webhook`, {
+      await fetchWithRetry(`${baseUrl}/api/payments/webhook`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -296,7 +333,7 @@ async function main() {
         body: payBody,
       });
 
-      await fetch(`${baseUrl}/api/orders/${order.id}/status`, {
+      await fetchWithRetry(`${baseUrl}/api/orders/${order.id}/status`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -307,7 +344,7 @@ async function main() {
 
       await sleep(250 + Math.floor(Math.random() * 500));
       readyAtByOrder.set(order.id, Date.now());
-      await fetch(`${baseUrl}/api/orders/${order.id}/status`, {
+      await fetchWithRetry(`${baseUrl}/api/orders/${order.id}/status`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
