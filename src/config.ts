@@ -36,6 +36,7 @@ const envSchema = z.object({
   OFFER_TTL_MS: z.coerce.number().int().positive().optional(),
   EXCLUSION_COOLDOWN_SECONDS: z.coerce.number().int().positive().default(60),
   RIDER_OFFLINE_SECONDS: z.coerce.number().int().positive().default(60),
+  UNPAID_ORDER_TTL_SECONDS: z.coerce.number().int().positive().default(900),
   DEFAULT_RIDER_SPEED_KMH: z.coerce.number().positive().default(20),
   RATE_LIMIT_MAX_PER_MIN: z.coerce.number().int().positive().default(3000),
 });

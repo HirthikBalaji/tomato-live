@@ -19,7 +19,7 @@ import {
   ExpireOfferJob,
   JitReadyJob,
 } from './dispatch.queue';
-import { transitionOrderStatus } from '../orders/orders.service';
+import { sweepUnpaidOrders, transitionOrderStatus } from '../orders/orders.service';
 
 const BATCH_MAX_PICKUP_METERS = 1500;
 const BATCH_MAX_DROP_METERS = 2000;
@@ -723,6 +723,9 @@ export async function processCapacityFreed(riderId?: string): Promise<number> {
 export async function runDispatchSweeperTick(): Promise<void> {
   // 1. Remove riders silent for > 60s
   await sweepOfflineRiders();
+
+  // 1b. Auto-cancel stale unpaid PLACED orders past TTL
+  await sweepUnpaidOrders();
 
   // 2. Recover expired PENDING offers
   const expiredRes = await pool.query<{ id: string }>(

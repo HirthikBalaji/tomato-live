@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { PoolClient } from 'pg';
+import { config } from '../../config';
 import { pool, withTxRetry } from '../../db/pool';
 import { AppError } from '../../errors';
 import { UserRole } from '../auth/auth.service';
@@ -747,4 +748,82 @@ export async function updateOrderPrepTime(params: {
   });
 
   return formatOrderResponse(updatedOrder);
+}
+
+export async function sweepUnpaidOrders(
+  ttlSeconds = config.UNPAID_ORDER_TTL_SECONDS
+): Promise<number> {
+  const staleRes = await pool.query<{ id: string }>(
+    `SELECT id
+     FROM orders
+     WHERE status = 'PLACED'
+       AND payment_status = 'PENDING'
+       AND placed_at <= now() - ($1 * interval '1 second')
+     ORDER BY placed_at ASC
+     LIMIT 100`,
+    [ttlSeconds]
+  );
+
+  let expiredCount = 0;
+  for (const row of staleRes.rows) {
+    const cancelled = await withTxRetry(async (client) => {
+      const upd = await client.query<OrderRow>(
+        `UPDATE orders
+         SET status = 'CANCELLED',
+             cancelled_at = now(),
+             cancel_reason = COALESCE(cancel_reason, 'PAYMENT_TIMEOUT'),
+             updated_at = now()
+         WHERE id = $1
+           AND status = 'PLACED'
+           AND payment_status = 'PENDING'
+         RETURNING *`,
+        [row.id]
+      );
+      if (upd.rowCount === 0) return null;
+
+      await client.query(
+        `INSERT INTO order_events (order_id, from_status, to_status, actor_id, actor_role, metadata)
+         VALUES ($1, 'PLACED', 'CANCELLED', NULL, 'system', $2::jsonb)`,
+        [row.id, JSON.stringify({ event: 'unpaid_timeout', ttl_seconds: ttlSeconds })]
+      );
+
+      const restRes = await client.query<{ lat: number; lng: number }>(
+        `SELECT lat, lng FROM restaurants WHERE id = $1`,
+        [upd.rows[0].restaurant_id]
+      );
+      const orderRow = upd.rows[0];
+      orderRow.restaurant_lat = restRes.rows[0]?.lat;
+      orderRow.restaurant_lng = restRes.rows[0]?.lng;
+      return orderRow;
+    });
+
+    if (cancelled) {
+      expiredCount++;
+      const ts = new Date().toISOString();
+      await publishTrackingEvent({
+        type: 'status',
+        order_id: cancelled.id,
+        status: 'CANCELLED',
+        eta_seconds: cancelled.eta_seconds,
+        rider_id: null,
+        timestamp: ts,
+      });
+      publishOpsEventAsync({
+        type: 'order_status',
+        order_id: cancelled.id,
+        status: 'CANCELLED',
+        restaurant_id: cancelled.restaurant_id,
+        rider_id: null,
+        restaurant_lat: cancelled.restaurant_lat,
+        restaurant_lng: cancelled.restaurant_lng,
+        delivery_lat: cancelled.delivery_lat,
+        delivery_lng: cancelled.delivery_lng,
+        eta_seconds: cancelled.eta_seconds,
+        total: cancelled.total,
+        timestamp: ts,
+      });
+    }
+  }
+
+  return expiredCount;
 }

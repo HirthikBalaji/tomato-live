@@ -8,6 +8,7 @@ import {
   evaluateBatchCandidate,
   startDispatchWorker,
 } from '../src/modules/dispatch/dispatch.worker';
+import { sweepUnpaidOrders } from '../src/modules/orders/orders.service';
 import { trackingBroker } from '../src/modules/tracking/tracking.routes';
 import { redis } from '../src/redis/client';
 import { resetTestState, signWebhook } from './helpers';
@@ -424,5 +425,64 @@ describe('Feature Extensions Integration Suite', () => {
     });
     expect(slowPrepEval.compatible).toBe(false);
     expect(slowPrepEval.reason).toBe('freshness_penalty');
+  });
+
+  it('auto-expires stale unpaid PLACED orders via sweepUnpaidOrders while preserving paid ones', async () => {
+    const actors = await seedActors(0, 1, 1, 1);
+    const r1 = actors.restaurants[0];
+    const c1 = actors.customers[0];
+
+    const createOne = async (key: string) => {
+      const res = await fetch(`${baseUrl}/api/orders`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${c1.token}`,
+          'Idempotency-Key': key,
+        },
+        body: JSON.stringify({
+          restaurant_id: r1.id,
+          items: [{ name: 'Idli', quantity: 1, unit_price: 100 }],
+          delivery_location: { lat: 12.978, lng: 77.602 },
+        }),
+      });
+      return (await res.json()) as { id: string; total: number };
+    };
+
+    const unpaid = await createOne('unpaid-stale');
+    const paid = await createOne('paid-stale');
+
+    const payBody = JSON.stringify({
+      id: 'evt_paid_stale',
+      type: 'payment.succeeded',
+      data: { order_id: paid.id, amount: paid.total },
+    });
+    await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Signature': signWebhook(payBody) },
+      body: payBody,
+    });
+
+    // Backdate placed_at past 900s TTL
+    await pool.query(
+      `UPDATE orders SET placed_at = now() - interval '1200 seconds' WHERE id = ANY($1::uuid[])`,
+      [[unpaid.id, paid.id]]
+    );
+
+    const expired = await sweepUnpaidOrders(900);
+    expect(expired).toBe(1);
+
+    const unpaidRow = await pool.query<{ status: string; cancel_reason: string | null }>(
+      `SELECT status, cancel_reason FROM orders WHERE id = $1`,
+      [unpaid.id]
+    );
+    expect(unpaidRow.rows[0].status).toBe('CANCELLED');
+    expect(unpaidRow.rows[0].cancel_reason).toBe('PAYMENT_TIMEOUT');
+
+    const paidRow = await pool.query<{ status: string }>(
+      `SELECT status FROM orders WHERE id = $1`,
+      [paid.id]
+    );
+    expect(paidRow.rows[0].status).toBe('PLACED');
   });
 });
