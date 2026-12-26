@@ -2,7 +2,11 @@ import { config } from '../../config';
 import { pool, withTxRetry } from '../../db/pool';
 import { AppError } from '../../errors';
 import { redis } from '../../redis/client';
-import { enqueueOfferExpiry } from '../dispatch/dispatch.queue';
+import {
+  enqueueCapacityFreed,
+  enqueueOfferExpiry,
+  enqueueOrderDispatch,
+} from '../dispatch/dispatch.queue';
 import { publishOpsEventAsync } from '../ops/ops.events';
 import {
   computeEtaSeconds,
@@ -335,6 +339,137 @@ export async function acceptRiderOffer(riderId: string, offerId: string) {
     }
     throw err;
   }
+}
+
+export async function rejectRiderOffer(
+  riderId: string,
+  offerId: string,
+  reason?: string
+) {
+  const result = await withTxRetry(async (client) => {
+    const lookupRes = await client.query<{ order_id: string }>(
+      `SELECT order_id FROM offers WHERE id = $1`,
+      [offerId]
+    );
+    if (lookupRes.rowCount === 0) {
+      throw new AppError(404, 'OFFER_NOT_FOUND', 'Offer not found');
+    }
+    const orderId = lookupRes.rows[0].order_id;
+
+    // Consistent lock order: orders -> offers -> riders
+    const orderRes = await client.query<{ id: string; status: string }>(
+      `SELECT id, status FROM orders WHERE id = $1 FOR UPDATE`,
+      [orderId]
+    );
+    if (orderRes.rowCount === 0) {
+      throw new AppError(404, 'ORDER_NOT_FOUND', 'Order not found');
+    }
+
+    const offerRes = await client.query<{
+      id: string;
+      order_id: string;
+      rider_id: string;
+      status: string;
+      capacity_released: boolean;
+      is_expired: boolean;
+    }>(
+      `SELECT id, order_id, rider_id, status, capacity_released, (expires_at <= now()) AS is_expired
+       FROM offers
+       WHERE id = $1
+       FOR UPDATE`,
+      [offerId]
+    );
+    const offer = offerRes.rows[0];
+    if (!offer) {
+      throw new AppError(404, 'OFFER_NOT_FOUND', 'Offer not found');
+    }
+    if (offer.rider_id !== riderId) {
+      throw new AppError(
+        409,
+        'OFFER_NOT_OWNED',
+        'Offer does not belong to this rider'
+      );
+    }
+    if (offer.status === 'EXPIRED' || (offer.status === 'PENDING' && offer.is_expired)) {
+      throw new AppError(409, 'OFFER_EXPIRED', 'Offer has expired');
+    }
+    if (offer.status !== 'PENDING') {
+      throw new AppError(
+        409,
+        'OFFER_NOT_PENDING',
+        `Offer cannot be rejected in status ${offer.status}`
+      );
+    }
+
+    await client.query(
+      `UPDATE offers
+       SET status = 'EXPIRED',
+           capacity_released = true,
+           resolved_at = COALESCE(resolved_at, now())
+       WHERE id = $1`,
+      [offer.id]
+    );
+
+    if (!offer.capacity_released) {
+      await client.query(
+        `UPDATE riders SET load = load - 1 WHERE id = $1`,
+        [riderId]
+      );
+    }
+
+    await client.query(
+      `INSERT INTO dispatch_exclusions (order_id, rider_id, excluded_until)
+       VALUES ($1, $2, now() + ($3 * interval '1 second'))
+       ON CONFLICT (order_id, rider_id)
+       DO UPDATE SET excluded_until = EXCLUDED.excluded_until`,
+      [orderId, riderId, config.EXCLUSION_COOLDOWN_SECONDS]
+    );
+
+    await client.query(
+      `INSERT INTO order_events (order_id, from_status, to_status, actor_id, actor_role, metadata)
+       VALUES ($1, $2, $2, $3, 'rider', $4::jsonb)`,
+      [
+        orderId,
+        orderRes.rows[0].status,
+        riderId,
+        JSON.stringify({
+          event: 'offer_rejected',
+          offer_id: offer.id,
+          reason: reason ?? null,
+        }),
+      ]
+    );
+
+    return {
+      ok: true as const,
+      offer_id: offer.id,
+      order_id: orderId,
+      status: 'EXPIRED' as const,
+      releasedCapacity: !offer.capacity_released,
+    };
+  });
+
+  publishOpsEventAsync({
+    type: 'offer_event',
+    kind: 'expiry',
+    rejected: true,
+    offer_id: result.offer_id,
+    order_id: result.order_id,
+    rider_id: riderId,
+    timestamp: new Date().toISOString(),
+  });
+
+  await enqueueOrderDispatch(result.order_id);
+  if (result.releasedCapacity) {
+    await enqueueCapacityFreed(riderId);
+  }
+
+  return {
+    ok: result.ok,
+    offer_id: result.offer_id,
+    order_id: result.order_id,
+    status: result.status,
+  };
 }
 
 async function sweepKeyPair(geoKey: string, lastSeenKey: string, cutoff: number): Promise<number> {

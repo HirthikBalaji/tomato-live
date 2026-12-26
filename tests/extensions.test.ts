@@ -1,0 +1,213 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { FastifyInstance } from 'fastify';
+import { buildApp } from '../src/app';
+import { pool } from '../src/db/pool';
+import { closeDispatchQueue } from '../src/modules/dispatch/dispatch.queue';
+import {
+  DispatchRuntime,
+  startDispatchWorker,
+} from '../src/modules/dispatch/dispatch.worker';
+import { trackingBroker } from '../src/modules/tracking/tracking.routes';
+import { redis } from '../src/redis/client';
+import { resetTestState, signWebhook } from './helpers';
+
+async function waitFor(fn: () => Promise<boolean>, timeoutMs = 8000): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (await fn()) return;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+}
+
+describe('Feature Extensions Integration Suite', () => {
+  let app: FastifyInstance;
+  let baseUrl: string;
+  let runtime: DispatchRuntime;
+
+  beforeAll(async () => {
+    app = await buildApp({ logger: false });
+    await app.listen({ port: 0, host: '127.0.0.1' });
+    const addr = app.server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 3000;
+    baseUrl = `http://127.0.0.1:${port}`;
+    runtime = startDispatchWorker({ sweeperIntervalMs: 400, concurrency: 5 });
+  });
+
+  beforeEach(async () => {
+    await resetTestState();
+  });
+
+  afterAll(async () => {
+    await runtime.stop();
+    await closeDispatchQueue();
+    await trackingBroker.close();
+    await app.close();
+    await redis.quit();
+    await pool.end();
+  });
+
+  async function seedActors(riders = 2, restaurants = 1, customers = 1, capacity = 2) {
+    const res = await fetch(`${baseUrl}/api/eval/actors`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        riders,
+        restaurants,
+        customers,
+        near: { lat: 12.9716, lng: 77.5946 },
+        rider_capacity: capacity,
+      }),
+    });
+    return (await res.json()) as {
+      riders: Array<{ id: string; token: string; capacity: number }>;
+      restaurants: Array<{ id: string; token: string }>;
+      customers: Array<{ id: string; token: string }>;
+    };
+  }
+
+  async function createReadyOrder(
+    customerToken: string,
+    restaurantId: string,
+    restaurantToken: string,
+    key: string,
+    extra: Record<string, unknown> = {}
+  ) {
+    const orderRes = await fetch(`${baseUrl}/api/orders`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${customerToken}`,
+        'Idempotency-Key': key,
+      },
+      body: JSON.stringify({
+        restaurant_id: restaurantId,
+        items: [{ name: 'Dosa', quantity: 1, unit_price: 200 }],
+        delivery_location: { lat: 12.978, lng: 77.602 },
+        ...extra,
+      }),
+    });
+    const order = (await orderRes.json()) as { id: string; total: number };
+    const payBody = JSON.stringify({
+      id: `evt_${key}`,
+      type: 'payment.succeeded',
+      data: { order_id: order.id, amount: order.total },
+    });
+    await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Signature': signWebhook(payBody),
+      },
+      body: payBody,
+    });
+    await fetch(`${baseUrl}/api/orders/${order.id}/status`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${restaurantToken}`,
+      },
+      body: JSON.stringify({ status: 'ACCEPTED' }),
+    });
+    await fetch(`${baseUrl}/api/orders/${order.id}/status`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${restaurantToken}`,
+      },
+      body: JSON.stringify({ status: 'READY' }),
+    });
+    return order;
+  }
+
+  it('rejects a pending offer explicitly, releases capacity, and re-dispatches to next rider immediately', async () => {
+    const actors = await seedActors(2, 1, 1, 1);
+    const [d1, d2] = actors.riders;
+    const r1 = actors.restaurants[0];
+    const c1 = actors.customers[0];
+
+    const restRow = await pool.query<{ lat: number; lng: number }>(
+      `SELECT lat, lng FROM restaurants WHERE id = $1`,
+      [r1.id]
+    );
+    const rPos = restRow.rows[0];
+
+    // Put d1 right at restaurant and d2 500m away
+    await fetch(`${baseUrl}/api/riders/${d1.id}/location`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${d1.token}` },
+      body: JSON.stringify({ lat: rPos.lat, lng: rPos.lng }),
+    });
+    await fetch(`${baseUrl}/api/riders/${d2.id}/location`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${d2.token}` },
+      body: JSON.stringify({ lat: rPos.lat + 0.005, lng: rPos.lng + 0.005 }),
+    });
+
+    const order = await createReadyOrder(c1.token, r1.id, r1.token, 'reject-1');
+
+    let d1OfferId = '';
+    await waitFor(async () => {
+      const res = await fetch(`${baseUrl}/api/riders/${d1.id}/offers`, {
+        headers: { Authorization: `Bearer ${d1.token}` },
+      });
+      const body = (await res.json()) as { offers: Array<{ offer_id: string }> };
+      if (body.offers.length > 0) {
+        d1OfferId = body.offers[0].offer_id;
+        return true;
+      }
+      return false;
+    });
+
+    // Other rider cannot reject d1's offer
+    const wrongRiderRes = await fetch(
+      `${baseUrl}/api/riders/${d2.id}/offers/${d1OfferId}/reject`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${d2.token}` },
+        body: JSON.stringify({ reason: 'too far' }),
+      }
+    );
+    expect(wrongRiderRes.status).toBe(409);
+
+    // d1 rejects explicitly -> immediate re-dispatch to d2 without waiting 30s TTL
+    const rejectRes = await fetch(
+      `${baseUrl}/api/riders/${d1.id}/offers/${d1OfferId}/reject`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${d1.token}` },
+        body: JSON.stringify({ reason: 'vehicle issue' }),
+      }
+    );
+    expect(rejectRes.status).toBe(200);
+    const rejectBody = (await rejectRes.json()) as { status: string; order_id: string };
+    expect(rejectBody.status).toBe('EXPIRED');
+    expect(rejectBody.order_id).toBe(order.id);
+
+    // d1 load released back to 0, d2 receives offer within 2s
+    const d1LoadRes = await pool.query<{ load: number }>(
+      `SELECT load FROM riders WHERE id = $1`,
+      [d1.id]
+    );
+    expect(d1LoadRes.rows[0].load).toBe(0);
+
+    await waitFor(async () => {
+      const res = await fetch(`${baseUrl}/api/riders/${d2.id}/offers`, {
+        headers: { Authorization: `Bearer ${d2.token}` },
+      });
+      const body = (await res.json()) as { offers: Array<{ offer_id: string }> };
+      return body.offers.length === 1;
+    });
+
+    // Re-rejecting already expired offer returns 409
+    const doubleReject = await fetch(
+      `${baseUrl}/api/riders/${d1.id}/offers/${d1OfferId}/reject`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${d1.token}` },
+        body: JSON.stringify({}),
+      }
+    );
+    expect(doubleReject.status).toBe(409);
+  });
+});

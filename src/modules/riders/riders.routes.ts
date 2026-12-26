@@ -6,7 +6,14 @@ import {
   acceptRiderOffer,
   getPendingRiderOffers,
   pingRiderLocation,
+  rejectRiderOffer,
 } from './riders.service';
+
+const rejectBodySchema = z
+  .object({
+    reason: z.string().max(200).optional(),
+  })
+  .optional();
 
 const riderParamsSchema = z.object({
   id: z.string().uuid(),
@@ -75,6 +82,23 @@ export async function riderRoutes(app: FastifyInstance) {
       const { id, offerId } = acceptOfferParamsSchema.parse(req.params);
       assertRiderOwnership(req.authUser!.sub, id);
       return acceptRiderOffer(id, offerId);
+    }
+  );
+
+  app.post(
+    '/api/riders/:id/offers/:offerId/reject',
+    {
+      preHandler: [authenticate, requireRole('rider')],
+      schema: {
+        tags: ['riders'],
+        summary: 'Explicitly reject a pending offer, release capacity, and immediately re-dispatch',
+      },
+    },
+    async (req) => {
+      const { id, offerId } = acceptOfferParamsSchema.parse(req.params);
+      assertRiderOwnership(req.authUser!.sub, id);
+      const body = rejectBodySchema.parse(req.body);
+      return rejectRiderOffer(id, offerId, body?.reason);
     }
   );
 }
