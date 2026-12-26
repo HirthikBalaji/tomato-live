@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { FastifyReply, FastifyRequest } from 'fastify';
 import jwt from 'jsonwebtoken';
 import { config } from '../../config';
+import { pool } from '../../db/pool';
 import { AppError } from '../../errors';
 
 export type UserRole = 'customer' | 'restaurant' | 'rider' | 'admin';
@@ -99,4 +100,20 @@ export function verifyPassword(password: string, stored: string): boolean {
   const expected = Buffer.from(expectedHex, 'hex');
   if (derived.length !== expected.length) return false;
   return crypto.timingSafeEqual(derived, expected);
+}
+
+export async function seedAdminFromEnv(): Promise<void> {
+  if (!config.ADMIN_EMAIL || !config.ADMIN_PASSWORD) {
+    return;
+  }
+  const email = config.ADMIN_EMAIL.toLowerCase();
+  const passwordHash = hashPassword(config.ADMIN_PASSWORD);
+  await pool.query(
+    `INSERT INTO users (role, name, email, password_hash)
+     VALUES ('admin', 'Admin', $1, $2)
+     ON CONFLICT (email) DO UPDATE
+       SET role = 'admin',
+           password_hash = EXCLUDED.password_hash`,
+    [email, passwordHash]
+  );
 }

@@ -1,8 +1,8 @@
-import { config, getOfferTtlMs } from '../../config';
+import { config } from '../../config';
 import { pool, withTxRetry } from '../../db/pool';
 import { AppError } from '../../errors';
 import { redis } from '../../redis/client';
-import { enqueueCapacityFreed, enqueueOfferExpiry } from '../dispatch/dispatch.queue';
+import { enqueueOfferExpiry } from '../dispatch/dispatch.queue';
 import {
   computeEtaSeconds,
   updateRiderSpeedAndGet,
@@ -67,12 +67,6 @@ export async function pingRiderLocation(
       location: { lat, lng },
       timestamp,
     });
-  }
-
-  // If there are waiting READY orders in Redis counter, nudge dispatch immediately
-  const waitingCount = await redis.get('dispatch:waiting_count');
-  if (waitingCount && Number(waitingCount) > 0) {
-    enqueueCapacityFreed(riderId).catch(() => {});
   }
 
   return { ok: true, timestamp };

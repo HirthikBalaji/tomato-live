@@ -250,7 +250,6 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
   const ttlSeconds = ttlMs / 1000;
 
   let createdOffer: { id: string; riderId: string } | null = null;
-  let shouldRetry = false;
 
   if (candidates.length > 0) {
     try {
@@ -270,7 +269,7 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
           lockedOrder.status !== 'READY' ||
           lockedOrder.rider_id !== null
         ) {
-          return { offer: null, retry: false };
+          return { offer: null };
         }
 
         const pendingRes = await client.query(
@@ -278,7 +277,7 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
           [orderId]
         );
         if ((pendingRes.rowCount ?? 0) > 0) {
-          return { offer: null, retry: false };
+          return { offer: null };
         }
 
         for (const riderId of candidates) {
@@ -308,7 +307,6 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
           );
           return {
             offer: { id: offerRes.rows[0].id, riderId },
-            retry: false,
           };
         }
 
@@ -320,11 +318,10 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
            WHERE id = $1`,
           [orderId]
         );
-        return { offer: null, retry: true };
+        return { offer: null };
       });
 
       createdOffer = txOut.offer;
-      shouldRetry = txOut.retry;
     } catch (err: unknown) {
       // Partial unique index violation means another worker created a PENDING offer concurrently
       if (
@@ -344,7 +341,6 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
        WHERE id = $1 AND status = 'READY' AND rider_id IS NULL`,
       [orderId]
     );
-    shouldRetry = true;
   }
 
   if (createdOffer) {
@@ -352,15 +348,7 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
     return createdOffer.id;
   }
 
-  if (shouldRetry) {
-    await redis.set('dispatch:waiting_count', '1', 'EX', 30);
-    const backoffMs = Math.min(
-      10000,
-      500 * Math.pow(2, Math.min(orderInfo.dispatch_attempts, 4))
-    );
-    await enqueueOrderDispatch(orderId, backoffMs);
-  }
-
+  // Sweeper is the sole retry loop when no rider is available; do not self re-enqueue
   return null;
 }
 
@@ -462,12 +450,6 @@ export async function processCapacityFreed(): Promise<number> {
      LIMIT 25`
   );
 
-  if (res.rows.length === 0) {
-    await redis.del('dispatch:waiting_count');
-    return 0;
-  }
-
-  await redis.set('dispatch:waiting_count', String(res.rows.length), 'EX', 30);
   for (const row of res.rows) {
     await enqueueOrderDispatch(row.id);
   }
@@ -489,7 +471,7 @@ export async function runDispatchSweeperTick(): Promise<void> {
     await expireOffer(row.id);
   }
 
-  // 3. Recover READY orders with no PENDING offer and no rider
+  // 3. Recover READY orders with no PENDING offer and no rider (sole retry loop)
   const readyRes = await pool.query<{ id: string }>(
     `SELECT o.id
      FROM orders o
@@ -499,17 +481,12 @@ export async function runDispatchSweeperTick(): Promise<void> {
        AND NOT EXISTS (
          SELECT 1 FROM offers f WHERE f.order_id = o.id AND f.status = 'PENDING'
        )
-     ORDER BY o.ready_at ASC NULLS LAST
+     ORDER BY o.ready_at ASC NULLS LAST, o.placed_at ASC
      LIMIT 100`
   );
 
-  if (readyRes.rows.length > 0) {
-    await redis.set('dispatch:waiting_count', String(readyRes.rows.length), 'EX', 30);
-    for (const row of readyRes.rows) {
-      await enqueueOrderDispatch(row.id);
-    }
-  } else {
-    await redis.del('dispatch:waiting_count');
+  for (const row of readyRes.rows) {
+    await enqueueOrderDispatch(row.id);
   }
 }
 

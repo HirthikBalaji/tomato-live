@@ -211,24 +211,57 @@ export function buildTemplatedAnswer(
   }
 }
 
+const STATUS_PHRASES: Record<string, string[]> = {
+  PLACED: ['PLACED'],
+  ACCEPTED: ['ACCEPTED'],
+  READY: ['READY'],
+  PICKED_UP: ['PICKED UP'],
+  DELIVERED: ['DELIVERED'],
+  CANCELLED: ['CANCELLED', 'CANCELED'],
+};
+
+const NEGATED_OR_FUTURE_PREFIX =
+  /\b(?:NOT|NOT YET|TO BE|WILL BE|CANNOT BE|BEFORE|UNTIL|YET TO BE|WAIT(?:ING)? TO BE|READY TO BE)\s*$/;
+
+const CLAIM_CONTEXT_PREFIX =
+  /(?:\b(?:IS|WAS|ARE|WERE|BEEN|BECAME|REMAINS|STATUS|ORDER|FOOD|DELIVERY|IT|CURRENTLY|ALREADY|NOW|STILL|JUST|MARKED)\b[^.!?\n]*$|[:=]\s*$)/;
+
 export function answerContradictsOrder(
   answer: string,
   actualStatus: string,
   actualDelayReason: DelayReason
 ): boolean {
-  const upper = answer.toUpperCase();
-  const statuses = ['PLACED', 'ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED', 'CANCELLED'];
-  for (const s of statuses) {
-    if (s === actualStatus) continue;
-    // Detect explicit current-state claims like "is DELIVERED" or "status: DELIVERED"
-    const patterns = [
-      new RegExp(`\\bSTATUS\\s*(?:IS|:)\\s*${s}\\b`),
-      new RegExp(`\\bCURRENTLY\\s+${s}\\b`),
-      new RegExp(`\\bHAS\\s+BEEN\\s+${s}\\b`),
-    ];
-    if (patterns.some((p) => p.test(upper))) {
+  const rawUpper = answer.toUpperCase();
+  const norm = rawUpper.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!norm) return true;
+
+  for (const [status, phrases] of Object.entries(STATUS_PHRASES)) {
+    if (status === actualStatus) continue;
+
+    // Reject explicit enum token of a different status
+    if (new RegExp(`\\b${status}\\b`).test(rawUpper)) {
       return true;
     }
+
+    for (const phrase of phrases) {
+      const re = new RegExp(`\\b${phrase}\\b`, 'g');
+      let match: RegExpExecArray | null;
+      while ((match = re.exec(norm)) !== null) {
+        const before = norm.slice(Math.max(0, match.index - 45), match.index);
+        if (NEGATED_OR_FUTURE_PREFIX.test(before)) {
+          continue;
+        }
+        if (CLAIM_CONTEXT_PREFIX.test(before) || match.index === 0) {
+          return true;
+        }
+      }
+    }
+  }
+
+  // Fall back to template when unsure (e.g. actual status is not confirmed in answer)
+  const expectedPhrases = STATUS_PHRASES[actualStatus] ?? [actualStatus];
+  if (!expectedPhrases.some((p) => new RegExp(`\\b${p}\\b`).test(norm))) {
+    return true;
   }
 
   const reasons: DelayReason[] = [
@@ -239,7 +272,7 @@ export function answerContradictsOrder(
     'ON_TIME',
   ];
   for (const r of reasons) {
-    if (r !== actualDelayReason && upper.includes(r)) {
+    if (r !== actualDelayReason && rawUpper.includes(r)) {
       return true;
     }
   }

@@ -46,11 +46,21 @@ All dispatch invariants are enforced inside PostgreSQL transactions, never by Re
    - Transitions `PENDING -> EXPIRED`, sets `capacity_released = true`, decrements `riders.load`.
    - Records `(order_id, rider_id)` in `dispatch_exclusions` with `excluded_until = now() + EXCLUSION_COOLDOWN_SECONDS`.
    - Immediately re-enqueues dispatch for the order so the next nearest eligible rider receives an offer.
-4. Once all nearby riders have been tried and excluded, the order remains `READY` and retries with capped exponential backoff; when `excluded_until <= now()`, exclusions are deleted so riders become eligible again.
+4. Once all nearby riders have been tried and excluded, the order remains `READY`.
 
 ---
 
-## 3. Scaling Location Writes & SSE Tracking
+## 3. Bounded Retry Loop & Shortage Behaviour
+
+Under a sustained rider shortage (e.g. `20` riders with capacity `2` and `60` `READY` orders), naive per-order backoff re-enqueues and per-ping wakeups cause exponential job amplification in Redis. To keep BullMQ queue depth and Redis commands/sec strictly bounded:
+
+1. **Per-order BullMQ deduplication**: `enqueueOrderDispatch(orderId)` uses `jobId: "dispatch-" + orderId` with `removeOnComplete: true` and `removeOnFail: true`. At most one queued or active dispatch job can exist per order at any time.
+2. **Single retry loop (periodic sweeper)**: When `dispatchOrder` finds no eligible free rider, it records `last_dispatch_at = now()` and **returns without self re-enqueuing**. The periodic sweeper (`runDispatchSweeperTick`, every 2s) is the sole retry loop, picking up `READY` unassigned orders whose `last_dispatch_at` is older than `3s` and no `PENDING` offer exists.
+3. **Zero per-ping dispatch wakeups**: `POST /api/riders/:id/location` does not enqueue `capacity-freed` jobs. Instead, `capacity-freed` (deduplicated globally with `jobId: "capacity-freed"`) is only enqueued when capacity is actually freed (`DELIVERED`, `CANCELLED`, or offer `EXPIRED`). Delayed jobs in BullMQ are therefore strictly bounded by the number of active `PENDING` offers, and Redis `ops/sec` stays flat regardless of shortage duration.
+
+---
+
+## 4. Scaling Location Writes & SSE Tracking
 
 ### Rough Numbers (50,000 orders/day, one city)
 - Peak load (~3x daily average during dinner rush): ~1.7–2.0 orders/sec created, ~6–10 status transitions/sec.

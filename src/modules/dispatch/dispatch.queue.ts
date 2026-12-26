@@ -27,7 +27,7 @@ export function getDispatchQueue(): Queue {
       connection: queueConn,
       defaultJobOptions: {
         removeOnComplete: true,
-        removeOnFail: 200,
+        removeOnFail: true,
       },
     });
   }
@@ -45,18 +45,16 @@ export async function closeDispatchQueue(): Promise<void> {
   }
 }
 
-export async function enqueueOrderDispatch(
-  orderId: string,
-  delayMs = 0
-): Promise<void> {
+export async function enqueueOrderDispatch(orderId: string): Promise<void> {
   const queue = getDispatchQueue();
   await queue.add(
     'dispatch-order',
     { orderId } satisfies DispatchOrderJob,
     {
-      delay: delayMs,
-      attempts: 3,
-      backoff: { type: 'exponential', delay: 500 },
+      // At most one queued/active dispatch job per order
+      jobId: `dispatch-${orderId}`,
+      attempts: 2,
+      backoff: { type: 'fixed', delay: 500 },
     }
   );
 }
@@ -85,6 +83,8 @@ export async function enqueueCapacityFreed(riderId: string): Promise<void> {
     'capacity-freed',
     { riderId } satisfies CapacityFreedJob,
     {
+      // Deduplicate capacity-freed wakeups globally
+      jobId: 'capacity-freed',
       attempts: 2,
     }
   );

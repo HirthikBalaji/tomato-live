@@ -20,6 +20,8 @@ const envSchema = z.object({
   LLM_API_KEY: z.string().optional().default(''),
   LLM_MODEL: z.string().optional().default('gpt-4o-mini'),
   LLM_BASE_URL: z.string().optional().default('https://api.openai.com/v1'),
+  ADMIN_EMAIL: z.string().email().optional().or(z.literal('')).default(''),
+  ADMIN_PASSWORD: z.string().optional().default(''),
   DISPATCH_RADIUS_METERS: z.coerce.number().positive().default(5000),
   DISPATCH_SURGE_RADIUS_METERS: z.coerce.number().positive().default(10000),
   OFFER_TTL_SECONDS: z.coerce.number().int().positive().default(30),

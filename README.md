@@ -52,6 +52,8 @@ npm run simulate  # 100 moving riders (5s pings) & 300 orders in 2 minutes via p
 | `LLM_API_KEY` | `""` | OpenAI-compatible API key for `POST /api/support/ask` (falls back to template if unset) |
 | `LLM_MODEL` | `gpt-4o-mini` | Chat completions model for support tool calling |
 | `LLM_BASE_URL` | `https://api.openai.com/v1` | Base URL for OpenAI-compatible LLM API |
+| `ADMIN_EMAIL` | `""` | If set with `ADMIN_PASSWORD`, seeds/updates an `admin` user at startup |
+| `ADMIN_PASSWORD` | `""` | Password for the seeded `admin` user (log in via `POST /api/auth/login`) |
 | `DISPATCH_RADIUS_METERS` | `5000` | Normal rider search radius around restaurant |
 | `DISPATCH_SURGE_RADIUS_METERS` | `10000` | Widened radius when waiting orders outnumber free riders |
 | `OFFER_TTL_SECONDS` | `30` | Seconds before an unaccepted offer expires |
@@ -160,12 +162,20 @@ curl -s -X POST http://localhost:3000/api/orders/$ORDER_ID/status \
   -d '{"status":"DELIVERED"}'
 ```
 
-### 9. AI Support
+### 9. AI Support & Admin Delayed Orders
 ```bash
 curl -s -X POST http://localhost:3000/api/support/ask \
   -H "Authorization: Bearer $CUSTOMER_TOKEN" \
   -H 'Content-Type: application/json' \
   -d "{\"order_id\":\"$ORDER_ID\",\"question\":\"Where is my order?\"}"
+
+# Log in as the seeded admin (requires ADMIN_EMAIL and ADMIN_PASSWORD)
+ADMIN_TOKEN=$(curl -s -X POST http://localhost:3000/api/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"admin@tomatolive.local","password":"change_me_admin_password"}' | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));console.log(d.token)")
+
+curl -s http://localhost:3000/api/admin/delayed-orders \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
 ---
