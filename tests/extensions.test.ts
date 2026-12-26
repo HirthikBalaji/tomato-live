@@ -280,4 +280,54 @@ describe('Feature Extensions Integration Suite', () => {
     const score = await redis.zscore('riders:last_seen', d1.id);
     expect(score).toBeNull();
   });
+
+  it('allows restaurant to adjust prep_seconds and recomputes ETA for pre-pickup orders', async () => {
+    const actors = await seedActors(1, 1, 1, 2);
+    const r1 = actors.restaurants[0];
+    const c1 = actors.customers[0];
+    const d1 = actors.riders[0];
+
+    const oRes = await fetch(`${baseUrl}/api/orders`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${c1.token}`,
+        'Idempotency-Key': 'prep-1',
+      },
+      body: JSON.stringify({
+        restaurant_id: r1.id,
+        items: [{ name: 'Thali', quantity: 1, unit_price: 250 }],
+        delivery_location: { lat: 12.978, lng: 77.602 },
+        prep_seconds: 120,
+      }),
+    });
+    const order = (await oRes.json()) as { id: string; eta_seconds: number };
+
+    // Customer forbidden from modifying prep time
+    const custTry = await fetch(`${baseUrl}/api/orders/${order.id}/prep-time`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${c1.token}` },
+      body: JSON.stringify({ prep_seconds: 600 }),
+    });
+    expect(custTry.status).toBe(403);
+
+    // Restaurant increases prep time to 600s -> ETA rises accordingly
+    const updRes = await fetch(`${baseUrl}/api/orders/${order.id}/prep-time`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${r1.token}` },
+      body: JSON.stringify({ prep_seconds: 600 }),
+    });
+    expect(updRes.status).toBe(200);
+    const updBody = (await updRes.json()) as { prep_seconds: number; eta_seconds: number };
+    expect(updBody.prep_seconds).toBe(600);
+    expect(updBody.eta_seconds).toBeGreaterThan(order.eta_seconds + 400);
+
+    // Rider cannot modify prep time either
+    const riderTry = await fetch(`${baseUrl}/api/orders/${order.id}/prep-time`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${d1.token}` },
+      body: JSON.stringify({ prep_seconds: 300 }),
+    });
+    expect(riderTry.status).toBe(403);
+  });
 });

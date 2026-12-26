@@ -601,3 +601,129 @@ export async function transitionOrderStatus(params: {
 
   return formatOrderResponse(updatedOrder);
 }
+
+export async function updateOrderPrepTime(params: {
+  orderId: string;
+  prepSeconds: number;
+  actorId: string;
+  actorRole: UserRole;
+}) {
+  if (params.actorRole !== 'restaurant' && params.actorRole !== 'admin') {
+    throw new AppError(
+      403,
+      'FORBIDDEN',
+      'Only the restaurant or admin can adjust prep time'
+    );
+  }
+
+  const updatedOrder = await withTxRetry(async (client) => {
+    const orderRes = await client.query<OrderRow>(
+      `SELECT o.*, r.lat AS restaurant_lat, r.lng AS restaurant_lng
+       FROM orders o
+       JOIN restaurants r ON r.id = o.restaurant_id
+       WHERE o.id = $1
+       FOR UPDATE OF o`,
+      [params.orderId]
+    );
+    const order = orderRes.rows[0];
+    if (!order) {
+      throw new AppError(404, 'ORDER_NOT_FOUND', 'Order not found');
+    }
+    if (
+      params.actorRole === 'restaurant' &&
+      order.restaurant_id !== params.actorId
+    ) {
+      throw new AppError(403, 'FORBIDDEN', 'Order belongs to another restaurant');
+    }
+    if (
+      order.status !== 'PLACED' &&
+      order.status !== 'ACCEPTED' &&
+      order.status !== 'READY'
+    ) {
+      throw new AppError(
+        409,
+        'ILLEGAL_TRANSITION',
+        `Cannot adjust prep time in status ${order.status}`
+      );
+    }
+
+    const riderLoc = order.rider_id
+      ? await getRiderGeoPosition(order.rider_id, order.is_demo)
+      : null;
+    const riderSpeed = order.rider_id
+      ? await getRiderSpeedKmh(order.rider_id)
+      : null;
+
+    const newEta = computeEtaSeconds({
+      status: order.status,
+      restaurant: { lat: order.restaurant_lat!, lng: order.restaurant_lng! },
+      delivery: { lat: order.delivery_lat, lng: order.delivery_lng },
+      riderLocation: riderLoc,
+      riderSpeedKmh: riderSpeed,
+      prepSeconds: params.prepSeconds,
+      acceptedAt: order.accepted_at,
+    });
+
+    const upd = await client.query<OrderRow>(
+      `UPDATE orders
+       SET prep_seconds = $1,
+           eta_seconds = $2,
+           updated_at = now()
+       WHERE id = $3
+       RETURNING *`,
+      [params.prepSeconds, newEta, order.id]
+    );
+    const row = upd.rows[0];
+    row.restaurant_lat = order.restaurant_lat;
+    row.restaurant_lng = order.restaurant_lng;
+
+    await client.query(
+      `INSERT INTO order_events (order_id, from_status, to_status, actor_id, actor_role, metadata)
+       VALUES ($1, $2, $2, $3, $4, $5::jsonb)`,
+      [
+        order.id,
+        order.status,
+        params.actorId,
+        params.actorRole,
+        JSON.stringify({
+          event: 'prep_time_updated',
+          previous_prep_seconds: order.prep_seconds,
+          prep_seconds: params.prepSeconds,
+        }),
+      ]
+    );
+
+    return row;
+  });
+
+  if (updatedOrder.rider_id) {
+    await setRiderOrderTracking(updatedOrder.rider_id, {
+      order_id: updatedOrder.id,
+      status: updatedOrder.status,
+      restaurant_lat: updatedOrder.restaurant_lat!,
+      restaurant_lng: updatedOrder.restaurant_lng!,
+      delivery_lat: updatedOrder.delivery_lat,
+      delivery_lng: updatedOrder.delivery_lng,
+      prep_seconds: updatedOrder.prep_seconds,
+      accepted_at: updatedOrder.accepted_at
+        ? updatedOrder.accepted_at.toISOString()
+        : new Date().toISOString(),
+    });
+  }
+
+  const riderPos = updatedOrder.rider_id
+    ? await getRiderGeoPosition(updatedOrder.rider_id, updatedOrder.is_demo)
+    : null;
+
+  await publishTrackingEvent({
+    type: 'status',
+    order_id: updatedOrder.id,
+    status: updatedOrder.status,
+    eta_seconds: updatedOrder.eta_seconds,
+    rider_id: updatedOrder.rider_id,
+    location: riderPos,
+    timestamp: new Date().toISOString(),
+  });
+
+  return formatOrderResponse(updatedOrder);
+}

@@ -6,6 +6,7 @@ import {
   createOrderIdempotent,
   getOrderForActor,
   transitionOrderStatus,
+  updateOrderPrepTime,
 } from './orders.service';
 
 const createOrderSchema = z.object({
@@ -29,6 +30,10 @@ const createOrderSchema = z.object({
 const statusBodySchema = z.object({
   status: z.enum(['ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED', 'CANCELLED']),
   reason: z.string().max(500).optional(),
+});
+
+const prepTimeBodySchema = z.object({
+  prep_seconds: z.number().int().min(0).max(7200),
 });
 
 const orderParamsSchema = z.object({
@@ -133,6 +138,27 @@ export async function orderRoutes(app: FastifyInstance) {
         actorId: req.authUser!.sub,
         actorRole: req.authUser!.role,
         reason: body.reason,
+      });
+    }
+  );
+
+  app.post(
+    '/api/orders/:id/prep-time',
+    {
+      preHandler: [authenticate],
+      schema: {
+        tags: ['orders'],
+        summary: 'Adjust remaining prep_seconds and broadcast recalculated ETA via SSE',
+      },
+    },
+    async (req) => {
+      const { id } = orderParamsSchema.parse(req.params);
+      const body = prepTimeBodySchema.parse(req.body);
+      return updateOrderPrepTime({
+        orderId: id,
+        prepSeconds: body.prep_seconds,
+        actorId: req.authUser!.sub,
+        actorRole: req.authUser!.role,
       });
     }
   );
