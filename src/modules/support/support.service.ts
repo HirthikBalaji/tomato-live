@@ -131,7 +131,7 @@ async function loadOwnedOrder(
       eta = cachedEta;
     } else {
       const riderLoc = order.rider_id
-        ? await getRiderGeoPosition(order.rider_id)
+        ? await getRiderGeoPosition(order.rider_id, order.is_demo)
         : null;
       const riderSpeed = order.rider_id
         ? await getRiderSpeedKmh(order.rider_id)

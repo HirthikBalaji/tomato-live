@@ -42,7 +42,7 @@ export async function riderRoutes(app: FastifyInstance) {
       const { id } = riderParamsSchema.parse(req.params);
       assertRiderOwnership(req.authUser!.sub, id);
       const body = locationBodySchema.parse(req.body);
-      return pingRiderLocation(id, body.lat, body.lng);
+      return pingRiderLocation(id, body.lat, body.lng, Boolean(req.authUser!.is_demo));
     }
   );
 

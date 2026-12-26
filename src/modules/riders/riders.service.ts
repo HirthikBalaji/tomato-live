@@ -9,9 +9,14 @@ import {
   updateRiderSpeedAndGet,
 } from '../tracking/eta.service';
 import {
+  getRiderGeoKey,
+  getRiderGeoPosition,
+  getRiderLastSeenKey,
   orderTrackMetaKey,
   publishTrackingEvent,
+  RIDER_GEO_DEMO_KEY,
   RIDER_GEO_KEY,
+  RIDER_LAST_SEEN_DEMO_KEY,
   RIDER_LAST_SEEN_KEY,
   riderOrdersKey,
   setRiderOrderTracking,
@@ -20,15 +25,16 @@ import {
 export async function pingRiderLocation(
   riderId: string,
   lat: number,
-  lng: number
+  lng: number,
+  isDemo = false
 ): Promise<{ ok: true; timestamp: string }> {
   const nowMs = Date.now();
   const timestamp = new Date(nowMs).toISOString();
 
   // Write ONLY to Redis: GEOADD + last-seen ZSET. Zero Postgres writes per ping.
   const pipeline = redis.pipeline();
-  pipeline.geoadd(RIDER_GEO_KEY, lng, lat, riderId);
-  pipeline.zadd(RIDER_LAST_SEEN_KEY, nowMs, riderId);
+  pipeline.geoadd(getRiderGeoKey(isDemo), lng, lat, riderId);
+  pipeline.zadd(getRiderLastSeenKey(isDemo), nowMs, riderId);
   await pipeline.exec();
 
   const smoothedSpeed = await updateRiderSpeedAndGet(riderId, lat, lng, nowMs);
@@ -114,6 +120,7 @@ export async function acceptRiderOffer(riderId: string, offerId: string) {
         id: string;
         status: string;
         rider_id: string | null;
+        is_demo: boolean;
         delivery_lat: number;
         delivery_lng: number;
         prep_seconds: number;
@@ -121,7 +128,7 @@ export async function acceptRiderOffer(riderId: string, offerId: string) {
         restaurant_lat: number;
         restaurant_lng: number;
       }>(
-        `SELECT o.id, o.status, o.rider_id, o.delivery_lat, o.delivery_lng,
+        `SELECT o.id, o.status, o.rider_id, o.is_demo, o.delivery_lat, o.delivery_lng,
                 o.prep_seconds, o.accepted_at, r.lat AS restaurant_lat, r.lng AS restaurant_lng
          FROM orders o
          JOIN restaurants r ON r.id = o.restaurant_id
@@ -243,11 +250,7 @@ export async function acceptRiderOffer(riderId: string, offerId: string) {
     });
 
     if (!result.alreadyAccepted) {
-      const geoPos = await redis.geopos(RIDER_GEO_KEY, riderId);
-      const riderLoc =
-        geoPos && geoPos[0] && geoPos[0][0] !== null
-          ? { lng: Number(geoPos[0][0]), lat: Number(geoPos[0][1]) }
-          : null;
+      const riderLoc = await getRiderGeoPosition(riderId, result.order.is_demo);
 
       const eta = computeEtaSeconds({
         status: 'READY',
@@ -334,14 +337,22 @@ export async function acceptRiderOffer(riderId: string, offerId: string) {
   }
 }
 
-export async function sweepOfflineRiders(): Promise<number> {
-  const cutoff = Date.now() - config.RIDER_OFFLINE_SECONDS * 1000;
-  const staleRiders = await redis.zrangebyscore(RIDER_LAST_SEEN_KEY, '-inf', cutoff);
+async function sweepKeyPair(geoKey: string, lastSeenKey: string, cutoff: number): Promise<number> {
+  const staleRiders = await redis.zrangebyscore(lastSeenKey, '-inf', cutoff);
   if (staleRiders.length === 0) return 0;
 
   const pipeline = redis.pipeline();
-  pipeline.zrem(RIDER_GEO_KEY, ...staleRiders);
-  pipeline.zrem(RIDER_LAST_SEEN_KEY, ...staleRiders);
+  pipeline.zrem(geoKey, ...staleRiders);
+  pipeline.zrem(lastSeenKey, ...staleRiders);
   await pipeline.exec();
   return staleRiders.length;
+}
+
+export async function sweepOfflineRiders(): Promise<number> {
+  const cutoff = Date.now() - config.RIDER_OFFLINE_SECONDS * 1000;
+  const [realCount, demoCount] = await Promise.all([
+    sweepKeyPair(RIDER_GEO_KEY, RIDER_LAST_SEEN_KEY, cutoff),
+    sweepKeyPair(RIDER_GEO_DEMO_KEY, RIDER_LAST_SEEN_DEMO_KEY, cutoff),
+  ]);
+  return realCount + demoCount;
 }

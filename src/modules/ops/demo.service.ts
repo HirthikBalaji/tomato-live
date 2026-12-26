@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { setMaxListeners } from 'node:events';
 import { FastifyInstance } from 'fastify';
 import { config } from '../../config';
 import { withTx } from '../../db/pool';
@@ -96,6 +97,7 @@ export async function startDemoRun(app: FastifyInstance): Promise<DemoStatus> {
   demoState.error = null;
 
   abortController = new AbortController();
+  setMaxListeners(100, abortController.signal);
   const signal = abortController.signal;
 
   publishOpsEventAsync({ type: 'demo_status', ...demoState });
@@ -133,21 +135,21 @@ async function runDemoLoop(
 
     for (let i = 0; i < 20; i++) {
       const u = await client.query<{ id: string }>(
-        `INSERT INTO users (role, name) VALUES ('rider', $1) RETURNING id`,
+        `INSERT INTO users (role, name, is_demo) VALUES ('rider', $1, true) RETURNING id`,
         [`demo-${runId.slice(0, 4)}-rider-${i + 1}`]
       );
       const id = u.rows[0].id;
       await client.query(
-        `INSERT INTO riders (id, name, capacity, load) VALUES ($1, $2, 2, 0)`,
+        `INSERT INTO riders (id, name, capacity, load, is_demo) VALUES ($1, $2, 2, 0, true)`,
         [id, `demo-rider-${i + 1}`]
       );
-      riders.push({ id, token: signToken({ sub: id, role: 'rider' }) });
+      riders.push({ id, token: signToken({ sub: id, role: 'rider', is_demo: true }) });
     }
 
     for (let i = 0; i < 5; i++) {
       const name = `Demo Kitchen ${i + 1}`;
       const u = await client.query<{ id: string }>(
-        `INSERT INTO users (role, name) VALUES ('restaurant', $1) RETURNING id`,
+        `INSERT INTO users (role, name, is_demo) VALUES ('restaurant', $1, true) RETURNING id`,
         [name]
       );
       const id = u.rows[0].id;
@@ -162,17 +164,20 @@ async function runDemoLoop(
         name,
         lat,
         lng,
-        token: signToken({ sub: id, role: 'restaurant' }),
+        token: signToken({ sub: id, role: 'restaurant', is_demo: true }),
       });
     }
 
     for (let i = 0; i < 15; i++) {
       const u = await client.query<{ id: string }>(
-        `INSERT INTO users (role, name) VALUES ('customer', $1) RETURNING id`,
+        `INSERT INTO users (role, name, is_demo) VALUES ('customer', $1, true) RETURNING id`,
         [`demo-cust-${i + 1}`]
       );
       const id = u.rows[0].id;
-      customers.push({ id, token: signToken({ sub: id, role: 'customer' }) });
+      customers.push({
+        id,
+        token: signToken({ sub: id, role: 'customer', is_demo: true }),
+      });
     }
 
     return { riders, restaurants, customers };

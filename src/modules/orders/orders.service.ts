@@ -33,6 +33,7 @@ export interface OrderRow {
   customer_id: string;
   restaurant_id: string;
   rider_id: string | null;
+  is_demo: boolean;
   status: OrderStatus;
   payment_status: 'PENDING' | 'SUCCEEDED';
   items: OrderItem[];
@@ -171,18 +172,35 @@ export async function createOrderIdempotent(params: {
       return { order: existingOrder, created: false };
     }
 
+    const custRes = await client.query<{ is_demo: boolean }>(
+      `SELECT is_demo FROM users WHERE id = $1`,
+      [params.customerId]
+    );
+    const customerIsDemo = custRes.rows[0]?.is_demo ?? false;
+
     const restRes = await client.query<{
       id: string;
       lat: number;
       lng: number;
       default_prep_seconds: number;
+      is_demo: boolean;
     }>(
-      `SELECT id, lat, lng, default_prep_seconds FROM restaurants WHERE id = $1`,
+      `SELECT r.id, r.lat, r.lng, r.default_prep_seconds, u.is_demo
+       FROM restaurants r
+       JOIN users u ON u.id = r.id
+       WHERE r.id = $1`,
       [params.restaurantId]
     );
     const restaurant = restRes.rows[0];
     if (!restaurant) {
       throw new AppError(404, 'RESTAURANT_NOT_FOUND', 'Restaurant not found');
+    }
+    if (restaurant.is_demo !== customerIsDemo) {
+      throw new AppError(
+        403,
+        'DEMO_ISOLATION_VIOLATION',
+        'Demo actors and real actors cannot mix on an order'
+      );
     }
 
     const total = params.items.reduce(
@@ -199,14 +217,15 @@ export async function createOrderIdempotent(params: {
 
     const insertOrder = await client.query<OrderRow>(
       `INSERT INTO orders (
-         customer_id, restaurant_id, status, payment_status,
+         customer_id, restaurant_id, is_demo, status, payment_status,
          items, total, delivery_lat, delivery_lng, prep_seconds, eta_seconds
        )
-       VALUES ($1, $2, 'PLACED', 'PENDING', $3::jsonb, $4, $5, $6, $7, $8)
+       VALUES ($1, $2, $3, 'PLACED', 'PENDING', $4::jsonb, $5, $6, $7, $8, $9)
        RETURNING *`,
       [
         params.customerId,
         params.restaurantId,
+        customerIsDemo,
         JSON.stringify(params.items),
         total,
         params.deliveryLocation.lat,
@@ -426,7 +445,7 @@ export async function transitionOrderStatus(params: {
     }
 
     const riderLoc = order.rider_id
-      ? await getRiderGeoPosition(order.rider_id)
+      ? await getRiderGeoPosition(order.rider_id, order.is_demo)
       : null;
     const riderSpeed = order.rider_id
       ? await getRiderSpeedKmh(order.rider_id)
@@ -543,7 +562,7 @@ export async function transitionOrderStatus(params: {
   }
 
   const riderPos = updatedOrder.rider_id
-    ? await getRiderGeoPosition(updatedOrder.rider_id)
+    ? await getRiderGeoPosition(updatedOrder.rider_id, updatedOrder.is_demo)
     : null;
 
   const statusTs = new Date().toISOString();

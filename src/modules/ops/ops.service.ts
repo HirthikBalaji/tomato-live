@@ -4,7 +4,12 @@ import { pool } from '../../db/pool';
 import { AppError } from '../../errors';
 import { createPubSubClient, redis } from '../../redis/client';
 import { getDispatchQueue } from '../dispatch/dispatch.queue';
-import { RIDER_GEO_KEY, RIDER_LAST_SEEN_KEY } from '../tracking/pubsub';
+import {
+  RIDER_GEO_DEMO_KEY,
+  RIDER_GEO_KEY,
+  RIDER_LAST_SEEN_DEMO_KEY,
+  RIDER_LAST_SEEN_KEY,
+} from '../tracking/pubsub';
 import {
   DispatchTraceRound,
   OPS_EVENTS_CHANNEL,
@@ -19,7 +24,8 @@ export async function getAdminMetrics() {
     dupRes,
     capRes,
     queueCounts,
-    onlineRiders,
+    onlineRealRiders,
+    onlineDemoRiders,
   ] = await Promise.all([
     pool.query<{ status: string; count: number }>(
       `SELECT status, count(*)::int AS count FROM orders GROUP BY status`
@@ -70,7 +76,13 @@ export async function getAdminMetrics() {
       Date.now() - config.RIDER_OFFLINE_SECONDS * 1000,
       '+inf'
     ),
+    redis.zcount(
+      RIDER_LAST_SEEN_DEMO_KEY,
+      Date.now() - config.RIDER_OFFLINE_SECONDS * 1000,
+      '+inf'
+    ),
   ]);
+  const onlineRiders = onlineRealRiders + onlineDemoRiders;
 
   const ordersByStatus: Record<string, number> = {
     PLACED: 0,
@@ -136,27 +148,34 @@ export async function getOrderDispatchTrace(orderId: string) {
 
 export async function getOpsSnapshot() {
   const cutoffMs = Date.now() - config.RIDER_OFFLINE_SECONDS * 1000;
-  const [restaurantsRes, ridersRes, ordersRes, onlineIds, rawFeed, metrics] =
-    await Promise.all([
-      pool.query<{ id: string; name: string; lat: number; lng: number }>(
-        `SELECT id, name, lat, lng FROM restaurants ORDER BY created_at DESC LIMIT 200`
-      ),
-      pool.query<{ id: string; name: string; load: number; capacity: number }>(
-        `SELECT id, name, load, capacity FROM riders`
-      ),
-      pool.query<{
-        id: string;
-        status: string;
-        restaurant_id: string;
-        rider_id: string | null;
-        delivery_lat: number;
-        delivery_lng: number;
-        restaurant_lat: number;
-        restaurant_lng: number;
-        eta_seconds: number | null;
-        total: number;
-      }>(
-        `SELECT o.id, o.status, o.restaurant_id, o.rider_id,
+  const [
+    restaurantsRes,
+    ridersRes,
+    ordersRes,
+    onlineRealIds,
+    onlineDemoIds,
+    rawFeed,
+    metrics,
+  ] = await Promise.all([
+    pool.query<{ id: string; name: string; lat: number; lng: number }>(
+      `SELECT id, name, lat, lng FROM restaurants ORDER BY created_at DESC LIMIT 200`
+    ),
+    pool.query<{ id: string; name: string; load: number; capacity: number }>(
+      `SELECT id, name, load, capacity FROM riders`
+    ),
+    pool.query<{
+      id: string;
+      status: string;
+      restaurant_id: string;
+      rider_id: string | null;
+      delivery_lat: number;
+      delivery_lng: number;
+      restaurant_lat: number;
+      restaurant_lng: number;
+      eta_seconds: number | null;
+      total: number;
+    }>(
+      `SELECT o.id, o.status, o.restaurant_id, o.rider_id,
                 o.delivery_lat, o.delivery_lng,
                 r.lat AS restaurant_lat, r.lng AS restaurant_lng,
                 o.eta_seconds, o.total
@@ -164,11 +183,12 @@ export async function getOpsSnapshot() {
          JOIN restaurants r ON r.id = o.restaurant_id
          ORDER BY o.placed_at DESC
          LIMIT 250`
-      ),
-      redis.zrangebyscore(RIDER_LAST_SEEN_KEY, cutoffMs, '+inf'),
-      redis.lrange(OPS_FEED_KEY, 0, 49),
-      getAdminMetrics(),
-    ]);
+    ),
+    redis.zrangebyscore(RIDER_LAST_SEEN_KEY, cutoffMs, '+inf'),
+    redis.zrangebyscore(RIDER_LAST_SEEN_DEMO_KEY, cutoffMs, '+inf'),
+    redis.lrange(OPS_FEED_KEY, 0, 49),
+    getAdminMetrics(),
+  ]);
 
   const riderMetaMap = new Map(ridersRes.rows.map((r) => [r.id, r]));
   const onlineRiders: Array<{
@@ -180,10 +200,11 @@ export async function getOpsSnapshot() {
     capacity: number;
   }> = [];
 
-  if (onlineIds.length > 0) {
-    const positions = await redis.geopos(RIDER_GEO_KEY, ...onlineIds);
-    for (let i = 0; i < onlineIds.length; i++) {
-      const id = onlineIds[i];
+  const appendPositions = async (ids: string[], geoKey: string) => {
+    if (ids.length === 0) return;
+    const positions = await redis.geopos(geoKey, ...ids);
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
       const pos = positions[i];
       if (!pos || pos[0] === null || pos[1] === null) continue;
       const meta = riderMetaMap.get(id);
@@ -196,7 +217,12 @@ export async function getOpsSnapshot() {
         capacity: meta?.capacity ?? 2,
       });
     }
-  }
+  };
+
+  await Promise.all([
+    appendPositions(onlineRealIds, RIDER_GEO_KEY),
+    appendPositions(onlineDemoIds, RIDER_GEO_DEMO_KEY),
+  ]);
 
   const feed: OpsFeedItem[] = rawFeed
     .map((item) => {

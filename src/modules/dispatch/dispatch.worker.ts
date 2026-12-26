@@ -9,7 +9,7 @@ import {
 } from '../ops/ops.events';
 import { sweepOfflineRiders } from '../riders/riders.service';
 import { haversineMeters, LatLng } from '../tracking/eta.service';
-import { RIDER_GEO_KEY, RIDER_LAST_SEEN_KEY } from '../tracking/pubsub';
+import { getRiderGeoKey, getRiderLastSeenKey } from '../tracking/pubsub';
 import {
   CapacityFreedJob,
   DISPATCH_QUEUE_NAME,
@@ -47,15 +47,20 @@ export function isBatchCompatible(
   return detour <= BATCH_MAX_DETOUR_METERS;
 }
 
-export async function isSurgeCondition(onlineRiderIds: string[]): Promise<boolean> {
+export async function isSurgeCondition(
+  onlineRiderIds: string[],
+  isDemo = false
+): Promise<boolean> {
   const waitingRes = await pool.query<{ cnt: string }>(
     `SELECT count(*)::text AS cnt
      FROM orders o
      WHERE o.status = 'READY'
        AND o.rider_id IS NULL
+       AND o.is_demo = $1
        AND NOT EXISTS (
          SELECT 1 FROM offers f WHERE f.order_id = o.id AND f.status = 'PENDING'
-       )`
+       )`,
+    [isDemo]
   );
   const waitingCount = Number(waitingRes.rows[0]?.cnt ?? 0);
   if (waitingCount === 0) return false;
@@ -65,8 +70,8 @@ export async function isSurgeCondition(onlineRiderIds: string[]): Promise<boolea
   const freeRes = await pool.query<{ cnt: string }>(
     `SELECT count(*)::text AS cnt
      FROM riders
-     WHERE id = ANY($1::uuid[]) AND load < capacity`,
-    [onlineRiderIds]
+     WHERE id = ANY($1::uuid[]) AND is_demo = $2 AND load < capacity`,
+    [onlineRiderIds, isDemo]
   );
   const freeRiders = Number(freeRes.rows[0]?.cnt ?? 0);
   return waitingCount > freeRiders;
@@ -81,10 +86,13 @@ interface NearbyGeoRider {
 async function findNearbyRidersWithStatus(
   lat: number,
   lng: number,
-  radiusMeters: number
+  radiusMeters: number,
+  isDemo = false
 ): Promise<NearbyGeoRider[]> {
+  const geoKey = getRiderGeoKey(isDemo);
+  const lastSeenKey = getRiderLastSeenKey(isDemo);
   const raw = (await redis.geosearch(
-    RIDER_GEO_KEY,
+    geoKey,
     'FROMLONLAT',
     lng,
     lat,
@@ -100,7 +108,7 @@ async function findNearbyRidersWithStatus(
   const cutoffMs = Date.now() - config.RIDER_OFFLINE_SECONDS * 1000;
   const pipeline = redis.pipeline();
   for (const [riderId] of raw) {
-    pipeline.zscore(RIDER_LAST_SEEN_KEY, riderId);
+    pipeline.zscore(lastSeenKey, riderId);
   }
   const scores = await pipeline.exec();
 
@@ -120,7 +128,8 @@ async function rankCandidatesWithTrace(
   nearbyRiders: NearbyGeoRider[],
   excludedSet: Set<string>,
   orderPickup: LatLng,
-  orderDrop: LatLng
+  orderDrop: LatLng,
+  isDemo = false
 ): Promise<{
   candidates: string[];
   riderMetaMap: Map<string, { load: number; capacity: number }>;
@@ -152,8 +161,8 @@ async function rankCandidatesWithTrace(
   }>(
     `SELECT id, load, capacity
      FROM riders
-     WHERE id = ANY($1::uuid[])`,
-    [eligibleGeoIds]
+     WHERE id = ANY($1::uuid[]) AND is_demo = $2`,
+    [eligibleGeoIds, isDemo]
   );
 
   const riderMetaMap = new Map(
@@ -233,9 +242,10 @@ async function rankCandidatesWithTrace(
 export async function findNearbyOnlineRiders(
   lat: number,
   lng: number,
-  radiusMeters: number
+  radiusMeters: number,
+  isDemo = false
 ): Promise<string[]> {
-  const rows = await findNearbyRidersWithStatus(lat, lng, radiusMeters);
+  const rows = await findNearbyRidersWithStatus(lat, lng, radiusMeters, isDemo);
   return rows.filter((r) => r.online).map((r) => r.riderId);
 }
 
@@ -244,13 +254,14 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
     id: string;
     status: string;
     rider_id: string | null;
+    is_demo: boolean;
     dispatch_attempts: number;
     delivery_lat: number;
     delivery_lng: number;
     restaurant_lat: number;
     restaurant_lng: number;
   }>(
-    `SELECT o.id, o.status, o.rider_id, o.dispatch_attempts,
+    `SELECT o.id, o.status, o.rider_id, o.is_demo, o.dispatch_attempts,
             o.delivery_lat, o.delivery_lng,
             r.lat AS restaurant_lat, r.lng AS restaurant_lng
      FROM orders o
@@ -262,6 +273,8 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
   if (!orderInfo || orderInfo.status !== 'READY' || orderInfo.rider_id !== null) {
     return null;
   }
+
+  const isDemo = orderInfo.is_demo;
 
   // Clear cooled-down exclusions first
   await pool.query(
@@ -279,10 +292,11 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
   const normalRaw = await findNearbyRidersWithStatus(
     orderInfo.restaurant_lat,
     orderInfo.restaurant_lng,
-    config.DISPATCH_RADIUS_METERS
+    config.DISPATCH_RADIUS_METERS,
+    isDemo
   );
   const normalOnlineIds = normalRaw.filter((r) => r.online).map((r) => r.riderId);
-  const surge = await isSurgeCondition(normalOnlineIds);
+  const surge = await isSurgeCondition(normalOnlineIds, isDemo);
   const searchRadius = surge
     ? config.DISPATCH_SURGE_RADIUS_METERS
     : config.DISPATCH_RADIUS_METERS;
@@ -293,7 +307,8 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
       : await findNearbyRidersWithStatus(
           orderInfo.restaurant_lat,
           orderInfo.restaurant_lng,
-          searchRadius
+          searchRadius,
+          isDemo
         );
 
   const { candidates, riderMetaMap, preSkipReasons } =
@@ -301,7 +316,8 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
       nearbyRaw,
       excludedSet,
       { lat: orderInfo.restaurant_lat, lng: orderInfo.restaurant_lng },
-      { lat: orderInfo.delivery_lat, lng: orderInfo.delivery_lng }
+      { lat: orderInfo.delivery_lat, lng: orderInfo.delivery_lng },
+      isDemo
     );
   const ttlMs = getOfferTtlMs();
   const ttlSeconds = ttlMs / 1000;
@@ -343,9 +359,9 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
           const reserveRes = await client.query<{ id: string }>(
             `UPDATE riders
              SET load = load + 1
-             WHERE id = $1 AND load < capacity
+             WHERE id = $1 AND is_demo = $2 AND load < capacity
              RETURNING id`,
-            [riderId]
+            [riderId, isDemo]
           );
           if (reserveRes.rowCount === 0) {
             raceSkippedIds.add(riderId);
@@ -558,17 +574,30 @@ export async function expireOffer(offerId: string): Promise<boolean> {
   return outcome.expired;
 }
 
-export async function processCapacityFreed(): Promise<number> {
+export async function processCapacityFreed(riderId?: string): Promise<number> {
+  let isDemoFilter: boolean | null = null;
+  if (riderId) {
+    const rRes = await pool.query<{ is_demo: boolean }>(
+      `SELECT is_demo FROM riders WHERE id = $1`,
+      [riderId]
+    );
+    if (rRes.rowCount && rRes.rowCount > 0) {
+      isDemoFilter = rRes.rows[0].is_demo;
+    }
+  }
+
   const res = await pool.query<{ id: string }>(
     `SELECT o.id
      FROM orders o
      WHERE o.status = 'READY'
        AND o.rider_id IS NULL
+       AND ($1::boolean IS NULL OR o.is_demo = $1)
        AND NOT EXISTS (
          SELECT 1 FROM offers f WHERE f.order_id = o.id AND f.status = 'PENDING'
        )
      ORDER BY o.ready_at ASC NULLS LAST, o.placed_at ASC
-     LIMIT 25`
+     LIMIT 25`,
+    [isDemoFilter]
   );
 
   for (const row of res.rows) {
@@ -631,8 +660,8 @@ export function startDispatchWorker(options?: {
         const data = job.data as ExpireOfferJob;
         await expireOffer(data.offerId);
       } else if (job.name === 'capacity-freed') {
-        const _data = job.data as CapacityFreedJob;
-        await processCapacityFreed();
+        const data = job.data as CapacityFreedJob;
+        await processCapacityFreed(data?.riderId);
       }
     },
     {

@@ -3,6 +3,16 @@ import { LatLng } from './eta.service';
 
 export const RIDER_GEO_KEY = 'riders:geo';
 export const RIDER_LAST_SEEN_KEY = 'riders:last_seen';
+export const RIDER_GEO_DEMO_KEY = 'riders:geo:demo';
+export const RIDER_LAST_SEEN_DEMO_KEY = 'riders:last_seen:demo';
+
+export function getRiderGeoKey(isDemo = false): string {
+  return isDemo ? RIDER_GEO_DEMO_KEY : RIDER_GEO_KEY;
+}
+
+export function getRiderLastSeenKey(isDemo = false): string {
+  return isDemo ? RIDER_LAST_SEEN_DEMO_KEY : RIDER_LAST_SEEN_KEY;
+}
 
 export function orderTrackChannel(orderId: string): string {
   return `order:track:${orderId}`;
@@ -92,8 +102,11 @@ export async function getCachedOrderEta(orderId: string): Promise<number | null>
   return Number.isFinite(num) ? num : null;
 }
 
-export async function getRiderGeoPosition(riderId: string): Promise<LatLng | null> {
-  const pos = await redis.geopos(RIDER_GEO_KEY, riderId);
+export async function getRiderGeoPosition(
+  riderId: string,
+  isDemo = false
+): Promise<LatLng | null> {
+  const pos = await redis.geopos(getRiderGeoKey(isDemo), riderId);
   if (!pos || !pos[0] || pos[0][0] === null || pos[0][1] === null) {
     return null;
   }

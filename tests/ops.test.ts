@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { FastifyInstance } from 'fastify';
 import { buildApp } from '../src/app';
@@ -372,4 +375,273 @@ describe('Ops Dashboard, Dispatch Trace, Metrics & Demo Runner', () => {
     const statusJson = (await statusAfter.json()) as { running: boolean };
     expect(statusJson.running).toBe(false);
   });
+
+  it('escapes/renders malicious restaurant name <img src=x onerror=alert(1)> as text in /ops tooltips and DOM', async () => {
+    const xssName = '<img src=x onerror=alert(1)>';
+    const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        role: 'restaurant',
+        name: xssName,
+        email: 'xss-rest@example.com',
+        password: 'password123',
+        lat: 12.9716,
+        lng: 77.5946,
+      }),
+    });
+    expect(regRes.status).toBe(201);
+    const rest = (await regRes.json()) as { id: string; name: string };
+    expect(rest.name).toBe(xssName);
+
+    // Fetch ops snapshot as admin to confirm restaurant arrives from API
+    const admin = await createAdminActor();
+    const sseCtrl = new AbortController();
+    const sseRes = await fetch(
+      `${baseUrl}/api/admin/ops/stream?token=${admin.token}`,
+      { signal: sseCtrl.signal }
+    );
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let raw = '';
+    while (!raw.includes('\n\n')) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      raw += decoder.decode(value, { stream: true });
+    }
+    sseCtrl.abort();
+    const dataLine = raw.split('\n').find((l) => l.startsWith('data: '))!;
+    const snapshot = JSON.parse(dataLine.slice(6)) as {
+      restaurants: Array<{ id: string; name: string; lat: number; lng: number }>;
+    };
+    const apiRest = snapshot.restaurants.find((r) => r.id === rest.id)!;
+    expect(apiRest.name).toBe(xssName);
+
+    // Execute public/ops.html script in a strict DOM stub and inspect bindTooltip argument
+    const html = fs.readFileSync(
+      path.resolve(process.cwd(), 'public', 'ops.html'),
+      'utf8'
+    );
+    const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+    expect(scriptMatch).toBeTruthy();
+    const scriptBody = scriptMatch![1];
+    expect(scriptBody).not.toContain('.innerHTML');
+
+    interface StubNode {
+      tagName?: string;
+      text: string;
+      children: StubNode[];
+      style: Record<string, string>;
+      className: string;
+      appendChild: (c: StubNode) => StubNode;
+      prepend: (c: StubNode) => void;
+      replaceChildren: () => void;
+      removeChild: (c: StubNode) => void;
+      addEventListener: () => void;
+      set textContent(v: string);
+      get textContent(): string;
+    }
+
+    const makeEl = (tag?: string): StubNode => {
+      const node: StubNode = {
+        tagName: tag,
+        text: '',
+        children: [],
+        style: {},
+        className: '',
+        appendChild(c) {
+          this.children.push(c);
+          return c;
+        },
+        prepend(c) {
+          this.children.unshift(c);
+        },
+        replaceChildren() {
+          this.children = [];
+          this.text = '';
+        },
+        removeChild(c) {
+          this.children = this.children.filter((x) => x !== c);
+        },
+        addEventListener() {},
+        set textContent(v: string) {
+          this.children = [];
+          this.text = String(v);
+        },
+        get textContent() {
+          return this.text + this.children.map((c) => c.textContent).join('');
+        },
+      };
+      return node;
+    };
+
+    const capturedTooltips: unknown[] = [];
+    const elementsById = new Map<string, StubNode>();
+    const getEl = (id: string) => {
+      if (!elementsById.has(id)) elementsById.set(id, makeEl('div'));
+      return elementsById.get(id)!;
+    };
+
+    const makeMarkerStub = () => {
+      const m = {
+        bindTooltip(arg: unknown) {
+          capturedTooltips.push(arg);
+          return m;
+        },
+        setTooltipContent(arg: unknown) {
+          capturedTooltips.push(arg);
+          return m;
+        },
+        setLatLng() { return m; },
+        setStyle() { return m; },
+        on() { return m; },
+        addTo() { return m; },
+      };
+      return m;
+    };
+
+    const sandbox = {
+      sessionStorage: { getItem: () => '', setItem: () => {}, removeItem: () => {} },
+      document: {
+        createElement: (tag: string) => makeEl(tag),
+        createTextNode: (t: string) => {
+          const n = makeEl('#text');
+          n.text = String(t);
+          return n;
+        },
+        getElementById: (id: string) => getEl(id),
+      },
+      L: {
+        map: () => ({ setView: () => ({}), removeLayer: () => {} }),
+        tileLayer: () => ({ addTo: () => {} }),
+        divIcon: () => ({}),
+        marker: () => makeMarkerStub(),
+        circleMarker: () => makeMarkerStub(),
+        polyline: () => ({ addTo: () => ({ setLatLngs: () => {} }) }),
+      },
+      fetch: async () => ({ ok: false }),
+      EventSource: function () {},
+      encodeURIComponent,
+      Date,
+      Map,
+      Object,
+      Array,
+      String,
+    };
+
+    vm.runInNewContext(
+      `${scriptBody}\nupsertRestaurant(${JSON.stringify(apiRest)});`,
+      sandbox
+    );
+
+    expect(capturedTooltips.length).toBe(1);
+    const tipNode = capturedTooltips[0] as StubNode;
+    expect(typeof tipNode).toBe('object');
+    expect(tipNode.tagName).toBe('span');
+    expect(tipNode.children.length).toBe(0);
+    expect(tipNode.textContent).toBe(`Restaurant: ${xssName}`);
+  });
+
+  it('isolates Run demo actors and orders from real actors and real orders', async () => {
+    const admin = await createAdminActor();
+    const actors = await seedActors(1);
+    const realRider = actors.riders[0];
+    const realRest = actors.restaurants[0];
+    const realCust = actors.customers[0];
+
+    // Real rider pings online right at the demo center
+    const pingRes = await fetch(`${baseUrl}/api/riders/${realRider.id}/location`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${realRider.token}`,
+      },
+      body: JSON.stringify({ lat: 12.9716, lng: 77.5946 }),
+    });
+    expect(pingRes.status).toBe(200);
+
+    // Start demo (20 demo riders, 30 demo orders)
+    const startRes = await fetch(`${baseUrl}/api/admin/demo/start`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(startRes.status).toBe(202);
+
+    // Wait until demo has created and dispatched several orders
+    await waitFor(async () => {
+      const r = await pool.query<{ cnt: string }>(
+        `SELECT count(*)::text AS cnt FROM offers f JOIN orders o ON o.id = f.order_id WHERE o.is_demo = true`
+      );
+      return Number(r.rows[0].cnt) >= 5;
+    }, 10000);
+
+    // Real rider must NEVER receive any demo order offer
+    const realOffersRes = await fetch(`${baseUrl}/api/riders/${realRider.id}/offers`, {
+      headers: { Authorization: `Bearer ${realRider.token}` },
+    });
+    const realOffersJson = (await realOffersRes.json()) as {
+      offers: Array<{ offer_id: string; order_id: string }>;
+    };
+    expect(realOffersJson.offers.length).toBe(0);
+
+    // Now take real rider offline, create a real READY order, and confirm NO demo rider is ever offered it
+    await redis.zrem('riders:last_seen', realRider.id);
+    await redis.zrem('riders:geo', realRider.id);
+
+    const oRes = await fetch(`${baseUrl}/api/orders`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${realCust.token}`,
+        'Idempotency-Key': 'real-vs-demo-1',
+      },
+      body: JSON.stringify({
+        restaurant_id: realRest.id,
+        items: [{ name: 'Real Food', quantity: 1, unit_price: 200 }],
+        delivery_location: { lat: 12.975, lng: 77.598 },
+      }),
+    });
+    const realOrder = (await oRes.json()) as { id: string; total: number };
+    const payBody = JSON.stringify({
+      id: 'evt_real_vs_demo_1',
+      type: 'payment.succeeded',
+      data: { order_id: realOrder.id, amount: realOrder.total },
+    });
+    await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Signature': signWebhook(payBody) },
+      body: payBody,
+    });
+    await fetch(`${baseUrl}/api/orders/${realOrder.id}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${realRest.token}` },
+      body: JSON.stringify({ status: 'ACCEPTED' }),
+    });
+    await fetch(`${baseUrl}/api/orders/${realOrder.id}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${realRest.token}` },
+      body: JSON.stringify({ status: 'READY' }),
+    });
+
+    // Wait 2.5s (past a sweeper tick) while demo riders are active
+    await new Promise((r) => setTimeout(r, 2500));
+
+    const realOrderOffers = await pool.query<{ cnt: string }>(
+      `SELECT count(*)::text AS cnt FROM offers WHERE order_id = $1`,
+      [realOrder.id]
+    );
+    expect(realOrderOffers.rows[0].cnt).toBe('0');
+
+    // Global SQL check: zero cross-isolation offers (demo vs real)
+    const crossOffers = await pool.query<{ cnt: string }>(
+      `SELECT count(*)::text AS cnt
+       FROM offers f
+       JOIN orders o ON o.id = f.order_id
+       JOIN riders r ON r.id = f.rider_id
+       WHERE o.is_demo <> r.is_demo`
+    );
+    expect(crossOffers.rows[0].cnt).toBe('0');
+
+    await stopDemoRun();
+  }, 25000);
 });

@@ -10,6 +10,7 @@ export type UserRole = 'customer' | 'restaurant' | 'rider' | 'admin';
 export interface AuthUser {
   sub: string;
   role: UserRole;
+  is_demo?: boolean;
 }
 
 declare module 'fastify' {
@@ -20,7 +21,14 @@ declare module 'fastify' {
 }
 
 export function signToken(user: AuthUser, expiresIn: string | number = '24h'): string {
-  return jwt.sign({ sub: user.sub, role: user.role }, config.JWT_SECRET, {
+  const payload: { sub: string; role: UserRole; is_demo?: boolean } = {
+    sub: user.sub,
+    role: user.role,
+  };
+  if (user.is_demo) {
+    payload.is_demo = true;
+  }
+  return jwt.sign(payload, config.JWT_SECRET, {
     expiresIn: expiresIn as jwt.SignOptions['expiresIn'],
   });
 }
@@ -35,7 +43,11 @@ export function verifyToken(token: string): AuthUser {
     ) {
       throw new AppError(401, 'UNAUTHORIZED', 'Invalid token payload');
     }
-    return { sub: decoded.sub, role: decoded.role as UserRole };
+    return {
+      sub: decoded.sub,
+      role: decoded.role as UserRole,
+      is_demo: decoded.is_demo === true,
+    };
   } catch (err) {
     if (err instanceof AppError) throw err;
     throw new AppError(401, 'UNAUTHORIZED', 'Invalid or expired token');

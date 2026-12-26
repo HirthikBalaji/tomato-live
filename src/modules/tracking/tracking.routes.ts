@@ -116,7 +116,7 @@ export async function trackingRoutes(app: FastifyInstance) {
       }
 
       const riderLocation = order.rider_id
-        ? await getRiderGeoPosition(order.rider_id)
+        ? await getRiderGeoPosition(order.rider_id, order.is_demo)
         : null;
       const riderSpeed = order.rider_id
         ? await getRiderSpeedKmh(order.rider_id)

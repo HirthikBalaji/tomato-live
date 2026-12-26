@@ -305,6 +305,21 @@
       return id ? id.slice(0, 8) : '-';
     }
 
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function makeTooltipNode(text) {
+      const span = document.createElement('span');
+      span.textContent = String(text);
+      return span;
+    }
+
     function upsertRestaurant(r) {
       if (restaurantMarkers.has(r.id)) return;
       const icon = L.divIcon({
@@ -313,7 +328,7 @@
         iconSize: [12, 12],
       });
       const m = L.marker([r.lat, r.lng], { icon })
-        .bindTooltip(`Restaurant: ${r.name || shortId(r.id)}`)
+        .bindTooltip(makeTooltipNode(`Restaurant: ${r.name || shortId(r.id)}`))
         .addTo(map);
       restaurantMarkers.set(r.id, m);
     }
@@ -331,7 +346,7 @@
           fillColor: '#38bdf8',
           fillOpacity: 0.95,
         })
-          .bindTooltip(`Rider ${shortId(r.id)}`)
+          .bindTooltip(makeTooltipNode(`Rider ${shortId(r.id)}`))
           .addTo(map);
         riderMarkers.set(r.id, m);
       }
@@ -341,10 +356,11 @@
     function upsertOrder(o) {
       ordersState.set(o.id, o);
       const color = STATUS_COLORS[o.status] || '#94a3b8';
+      const tipText = `Order ${shortId(o.id)} (${o.status})`;
       const existing = orderMarkers.get(o.id);
       if (existing) {
         existing.setStyle({ fillColor: color, color: '#0f172a' });
-        existing.setTooltipContent(`Order ${shortId(o.id)} (${o.status})`);
+        existing.setTooltipContent(makeTooltipNode(tipText));
       } else {
         const m = L.circleMarker([o.delivery_lat, o.delivery_lng], {
           radius: 7,
@@ -353,7 +369,7 @@
           fillColor: color,
           fillOpacity: 0.9,
         })
-          .bindTooltip(`Order ${shortId(o.id)} (${o.status})`)
+          .bindTooltip(makeTooltipNode(tipText))
           .on('click', () => loadDispatchTrace(o.id))
           .addTo(map);
         orderMarkers.set(o.id, m);
@@ -420,9 +436,17 @@
       document.getElementById('m-orders').textContent = `${active}/${total}`;
 
       const row = document.getElementById('m-statuses');
-      row.innerHTML = Object.entries(byStatus)
-        .map(([k, v]) => `<span class="status-pill" style="border-left:3px solid ${STATUS_COLORS[k] || '#64748b'}">${k}: <b>${v}</b></span>`)
-        .join('');
+      row.replaceChildren();
+      for (const [k, v] of Object.entries(byStatus)) {
+        const pill = document.createElement('span');
+        pill.className = 'status-pill';
+        pill.style.borderLeft = `3px solid ${STATUS_COLORS[k] || '#64748b'}`;
+        pill.appendChild(document.createTextNode(`${k}: `));
+        const b = document.createElement('b');
+        b.textContent = String(v);
+        pill.appendChild(b);
+        row.appendChild(pill);
+      }
     }
 
     function prependFeedItem(ev, append = false) {
@@ -430,10 +454,26 @@
       const div = document.createElement('div');
       div.className = `feed-item ${ev.kind || ''}`;
       const label = ev.kind === 'offer' ? 'OFFER' : ev.kind === 'accept' ? 'ACCEPT' : 'EXPIRY';
-      div.innerHTML = `
-        <div><strong>${label}</strong> order <code>${shortId(ev.order_id)}</code> &rarr; rider <code>${shortId(ev.rider_id)}</code></div>
-        <div class="feed-meta">${new Date(ev.timestamp).toLocaleTimeString()} · offer ${shortId(ev.offer_id)}</div>
-      `;
+
+      const top = document.createElement('div');
+      const strong = document.createElement('strong');
+      strong.textContent = label;
+      top.appendChild(strong);
+      top.appendChild(document.createTextNode(' order '));
+      const ordCode = document.createElement('code');
+      ordCode.textContent = shortId(ev.order_id);
+      top.appendChild(ordCode);
+      top.appendChild(document.createTextNode(' → rider '));
+      const ridCode = document.createElement('code');
+      ridCode.textContent = shortId(ev.rider_id);
+      top.appendChild(ridCode);
+
+      const meta = document.createElement('div');
+      meta.className = 'feed-meta';
+      meta.textContent = `${new Date(ev.timestamp).toLocaleTimeString()} · offer ${shortId(ev.offer_id)}`;
+
+      div.appendChild(top);
+      div.appendChild(meta);
       if (append) {
         feedEl.appendChild(div);
       } else {
@@ -448,41 +488,81 @@
       selectedOrderId = orderId;
       document.getElementById('trace-order-label').textContent = `(${shortId(orderId)})`;
       const box = document.getElementById('trace-box');
-      box.innerHTML = '<div style="color:var(--muted)">Loading trace...</div>';
+      const setMsg = (msg, color) => {
+        box.replaceChildren();
+        const d = document.createElement('div');
+        d.style.color = color;
+        d.textContent = msg;
+        box.appendChild(d);
+      };
+      setMsg('Loading trace...', 'var(--muted)');
       try {
-        const res = await fetch(`/api/admin/orders/${orderId}/dispatch-trace`, {
+        const res = await fetch(`/api/admin/orders/${encodeURIComponent(orderId)}/dispatch-trace`, {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (!res.ok) {
-          box.innerHTML = `<div style="color:#f87171">Failed to load trace (${res.status})</div>`;
+          setMsg(`Failed to load trace (${res.status})`, '#f87171');
           return;
         }
         const data = await res.json();
         if (!data.rounds || data.rounds.length === 0) {
-          box.innerHTML = `<div style="color:var(--muted)">No dispatch rounds recorded yet (status: ${data.status}).</div>`;
+          setMsg(`No dispatch rounds recorded yet (status: ${data.status}).`, 'var(--muted)');
           return;
         }
-        box.innerHTML = data.rounds
-          .map((rd) => {
-            const cands = (rd.candidates || [])
-              .map((c) => {
-                const cls = c.outcome === 'chosen' ? 'cand-chosen' : 'cand-skipped';
-                const loadStr = c.load !== null && c.capacity !== null ? `${c.load}/${c.capacity}` : '-';
-                return `<div class="cand-row ${cls}">
-                  <span><code>${shortId(c.rider_id)}</code> · ${c.distance_m}m · load ${loadStr}</span>
-                  <span>${c.outcome === 'chosen' ? 'CHOSEN' : c.reason}</span>
-                </div>`;
-              })
-              .join('');
-            return `<div class="round-card">
-              <div><strong>Round ${rd.round}</strong> ${rd.surge ? '<span class="badge" style="background:#b91c1c">SURGE</span>' : ''} · radius ${rd.radius_m}m</div>
-              <div class="feed-meta">${new Date(rd.timestamp).toLocaleTimeString()} · ${rd.candidates?.length || 0} candidate(s)</div>
-              ${cands || '<div class="feed-meta">No riders in radius</div>'}
-            </div>`;
-          })
-          .join('');
+        box.replaceChildren();
+        for (const rd of data.rounds) {
+          const card = document.createElement('div');
+          card.className = 'round-card';
+
+          const header = document.createElement('div');
+          const strong = document.createElement('strong');
+          strong.textContent = `Round ${rd.round}`;
+          header.appendChild(strong);
+          if (rd.surge) {
+            header.appendChild(document.createTextNode(' '));
+            const badge = document.createElement('span');
+            badge.className = 'badge';
+            badge.style.background = '#b91c1c';
+            badge.textContent = 'SURGE';
+            header.appendChild(badge);
+          }
+          header.appendChild(document.createTextNode(` · radius ${rd.radius_m}m`));
+          card.appendChild(header);
+
+          const meta = document.createElement('div');
+          meta.className = 'feed-meta';
+          meta.textContent = `${new Date(rd.timestamp).toLocaleTimeString()} · ${(rd.candidates || []).length} candidate(s)`;
+          card.appendChild(meta);
+
+          const cands = rd.candidates || [];
+          if (cands.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'feed-meta';
+            empty.textContent = 'No riders in radius';
+            card.appendChild(empty);
+          } else {
+            for (const c of cands) {
+              const crow = document.createElement('div');
+              crow.className = `cand-row ${c.outcome === 'chosen' ? 'cand-chosen' : 'cand-skipped'}`;
+              const left = document.createElement('span');
+              const code = document.createElement('code');
+              code.textContent = shortId(c.rider_id);
+              const loadStr = c.load !== null && c.capacity !== null ? `${c.load}/${c.capacity}` : '-';
+              left.appendChild(code);
+              left.appendChild(document.createTextNode(` · ${c.distance_m}m · load ${loadStr}`));
+
+              const right = document.createElement('span');
+              right.textContent = c.outcome === 'chosen' ? 'CHOSEN' : String(c.reason || '');
+
+              crow.appendChild(left);
+              crow.appendChild(right);
+              card.appendChild(crow);
+            }
+          }
+          box.appendChild(card);
+        }
       } catch (err) {
-        box.innerHTML = '<div style="color:#f87171">Network error loading trace</div>';
+        setMsg('Network error loading trace', '#f87171');
       }
     }
 
@@ -525,7 +605,7 @@
         (snap.riders || []).forEach(upsertRider);
         (snap.orders || []).forEach(upsertOrder);
         const feedEl = document.getElementById('feed');
-        feedEl.innerHTML = '';
+        feedEl.replaceChildren();
         (snap.feed || []).forEach((ev) => prependFeedItem(ev, true));
         renderMetrics(snap.metrics);
         refreshDemoStatus();
