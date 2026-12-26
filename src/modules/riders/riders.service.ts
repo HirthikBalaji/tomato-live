@@ -1,0 +1,322 @@
+import { config, getOfferTtlMs } from '../../config';
+import { pool, withTxRetry } from '../../db/pool';
+import { AppError } from '../../errors';
+import { redis } from '../../redis/client';
+import { enqueueCapacityFreed, enqueueOfferExpiry } from '../dispatch/dispatch.queue';
+import {
+  computeEtaSeconds,
+  updateRiderSpeedAndGet,
+} from '../tracking/eta.service';
+import {
+  orderTrackMetaKey,
+  publishTrackingEvent,
+  RIDER_GEO_KEY,
+  RIDER_LAST_SEEN_KEY,
+  riderOrdersKey,
+  setRiderOrderTracking,
+} from '../tracking/pubsub';
+
+export async function pingRiderLocation(
+  riderId: string,
+  lat: number,
+  lng: number
+): Promise<{ ok: true; timestamp: string }> {
+  const nowMs = Date.now();
+  const timestamp = new Date(nowMs).toISOString();
+
+  // Write ONLY to Redis: GEOADD + last-seen ZSET. Zero Postgres writes per ping.
+  const pipeline = redis.pipeline();
+  pipeline.geoadd(RIDER_GEO_KEY, lng, lat, riderId);
+  pipeline.zadd(RIDER_LAST_SEEN_KEY, nowMs, riderId);
+  await pipeline.exec();
+
+  const smoothedSpeed = await updateRiderSpeedAndGet(riderId, lat, lng, nowMs);
+
+  // Recompute ETA for any active orders tracked in Redis for this rider
+  const activeOrderIds = await redis.smembers(riderOrdersKey(riderId));
+  for (const orderId of activeOrderIds) {
+    const meta = await redis.hgetall(orderTrackMetaKey(orderId));
+    if (!meta || !meta.status) continue;
+    if (meta.status === 'DELIVERED' || meta.status === 'CANCELLED') continue;
+
+    const etaSeconds = computeEtaSeconds(
+      {
+        status: meta.status,
+        restaurant: {
+          lat: Number(meta.restaurant_lat),
+          lng: Number(meta.restaurant_lng),
+        },
+        delivery: {
+          lat: Number(meta.delivery_lat),
+          lng: Number(meta.delivery_lng),
+        },
+        riderLocation: { lat, lng },
+        riderSpeedKmh: smoothedSpeed,
+        prepSeconds: Number(meta.prep_seconds) || 300,
+        acceptedAt: meta.accepted_at || null,
+      },
+      nowMs
+    );
+
+    await publishTrackingEvent({
+      type: 'location',
+      order_id: orderId,
+      status: meta.status,
+      eta_seconds: etaSeconds,
+      rider_id: riderId,
+      location: { lat, lng },
+      timestamp,
+    });
+  }
+
+  // If there are waiting READY orders in Redis counter, nudge dispatch immediately
+  const waitingCount = await redis.get('dispatch:waiting_count');
+  if (waitingCount && Number(waitingCount) > 0) {
+    enqueueCapacityFreed(riderId).catch(() => {});
+  }
+
+  return { ok: true, timestamp };
+}
+
+export async function getPendingRiderOffers(riderId: string) {
+  const res = await pool.query<{ offer_id: string; order_id: string }>(
+    `SELECT id AS offer_id, order_id
+     FROM offers
+     WHERE rider_id = $1
+       AND status = 'PENDING'
+       AND expires_at > now()
+     ORDER BY created_at ASC`,
+    [riderId]
+  );
+
+  return { offers: res.rows };
+}
+
+export async function acceptRiderOffer(riderId: string, offerId: string) {
+  let expiredOfferToResolve: { offerId: string; orderId: string } | null = null;
+
+  try {
+    const result = await withTxRetry(async (client) => {
+      const lookupRes = await client.query<{ order_id: string }>(
+        `SELECT order_id FROM offers WHERE id = $1`,
+        [offerId]
+      );
+      if (lookupRes.rowCount === 0) {
+        throw new AppError(404, 'OFFER_NOT_FOUND', 'Offer not found');
+      }
+      const orderId = lookupRes.rows[0].order_id;
+
+      // Consistent lock order: orders -> offers -> riders
+      const orderRes = await client.query<{
+        id: string;
+        status: string;
+        rider_id: string | null;
+        delivery_lat: number;
+        delivery_lng: number;
+        prep_seconds: number;
+        accepted_at: Date | null;
+        restaurant_lat: number;
+        restaurant_lng: number;
+      }>(
+        `SELECT o.id, o.status, o.rider_id, o.delivery_lat, o.delivery_lng,
+                o.prep_seconds, o.accepted_at, r.lat AS restaurant_lat, r.lng AS restaurant_lng
+         FROM orders o
+         JOIN restaurants r ON r.id = o.restaurant_id
+         WHERE o.id = $1
+         FOR UPDATE OF o`,
+        [orderId]
+      );
+      const order = orderRes.rows[0];
+      if (!order) {
+        throw new AppError(404, 'ORDER_NOT_FOUND', 'Order not found');
+      }
+
+      const offerRes = await client.query<{
+        id: string;
+        order_id: string;
+        rider_id: string;
+        status: string;
+        expires_at: Date;
+        is_expired: boolean;
+      }>(
+        `SELECT id, order_id, rider_id, status, expires_at, (expires_at <= now()) AS is_expired
+         FROM offers
+         WHERE id = $1
+         FOR UPDATE`,
+        [offerId]
+      );
+      const offer = offerRes.rows[0];
+      if (!offer) {
+        throw new AppError(404, 'OFFER_NOT_FOUND', 'Offer not found');
+      }
+
+      if (offer.rider_id !== riderId) {
+        throw new AppError(
+          409,
+          'OFFER_NOT_OWNED',
+          'Offer does not belong to this rider'
+        );
+      }
+
+      // Repeat accept by winner is idempotent and returns 200
+      if (offer.status === 'ACCEPTED' && order.rider_id === riderId) {
+        return {
+          offer_id: offer.id,
+          order_id: order.id,
+          status: 'ACCEPTED' as const,
+          rider_id: riderId,
+          order,
+          alreadyAccepted: true,
+        };
+      }
+
+      if (offer.status === 'EXPIRED' || (offer.status === 'PENDING' && offer.is_expired)) {
+        if (offer.status === 'PENDING') {
+          expiredOfferToResolve = { offerId: offer.id, orderId: order.id };
+        }
+        throw new AppError(409, 'OFFER_EXPIRED', 'Offer has expired');
+      }
+
+      if (offer.status !== 'PENDING') {
+        throw new AppError(
+          409,
+          'OFFER_NOT_PENDING',
+          `Offer cannot be accepted in status ${offer.status}`
+        );
+      }
+
+      if (order.status !== 'READY' || order.rider_id !== null) {
+        throw new AppError(
+          409,
+          'ORDER_UNAVAILABLE',
+          `Order is no longer available for assignment (status=${order.status})`
+        );
+      }
+
+      const updOffer = await client.query<{ id: string }>(
+        `UPDATE offers
+         SET status = 'ACCEPTED', accepted_at = now()
+         WHERE id = $1 AND rider_id = $2 AND status = 'PENDING' AND expires_at > now()
+         RETURNING id`,
+        [offer.id, riderId]
+      );
+      if (updOffer.rowCount === 0) {
+        throw new AppError(409, 'OFFER_EXPIRED', 'Offer has expired or is no longer pending');
+      }
+
+      const updOrder = await client.query<{ id: string }>(
+        `UPDATE orders
+         SET rider_id = $1, assigned_at = now(), updated_at = now()
+         WHERE id = $2 AND status = 'READY' AND rider_id IS NULL
+         RETURNING id`,
+        [riderId, order.id]
+      );
+      if (updOrder.rowCount === 0) {
+        throw new AppError(
+          409,
+          'ORDER_UNAVAILABLE',
+          'Order was already assigned or cancelled'
+        );
+      }
+
+      await client.query(
+        `INSERT INTO order_events (order_id, from_status, to_status, actor_id, actor_role, metadata)
+         VALUES ($1, 'READY', 'READY', $2, 'rider', $3::jsonb)`,
+        [
+          order.id,
+          riderId,
+          JSON.stringify({ event: 'offer_accepted', offer_id: offer.id }),
+        ]
+      );
+
+      return {
+        offer_id: offer.id,
+        order_id: order.id,
+        status: 'ACCEPTED' as const,
+        rider_id: riderId,
+        order,
+        alreadyAccepted: false,
+      };
+    });
+
+    if (!result.alreadyAccepted) {
+      const geoPos = await redis.geopos(RIDER_GEO_KEY, riderId);
+      const riderLoc =
+        geoPos && geoPos[0] && geoPos[0][0] !== null
+          ? { lng: Number(geoPos[0][0]), lat: Number(geoPos[0][1]) }
+          : null;
+
+      const eta = computeEtaSeconds({
+        status: 'READY',
+        restaurant: {
+          lat: result.order.restaurant_lat,
+          lng: result.order.restaurant_lng,
+        },
+        delivery: {
+          lat: result.order.delivery_lat,
+          lng: result.order.delivery_lng,
+        },
+        riderLocation: riderLoc,
+        prepSeconds: result.order.prep_seconds,
+        acceptedAt: result.order.accepted_at,
+      });
+
+      await pool.query(`UPDATE orders SET eta_seconds = $1 WHERE id = $2`, [
+        eta,
+        result.order_id,
+      ]);
+
+      await setRiderOrderTracking(riderId, {
+        order_id: result.order_id,
+        status: 'READY',
+        restaurant_lat: result.order.restaurant_lat,
+        restaurant_lng: result.order.restaurant_lng,
+        delivery_lat: result.order.delivery_lat,
+        delivery_lng: result.order.delivery_lng,
+        prep_seconds: result.order.prep_seconds,
+        accepted_at: result.order.accepted_at
+          ? result.order.accepted_at.toISOString()
+          : new Date().toISOString(),
+      });
+
+      await publishTrackingEvent({
+        type: 'status',
+        order_id: result.order_id,
+        status: 'READY',
+        eta_seconds: eta,
+        rider_id: riderId,
+        location: riderLoc,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    return {
+      offer_id: result.offer_id,
+      order_id: result.order_id,
+      status: result.status,
+      rider_id: result.rider_id,
+    };
+  } catch (err) {
+    const toResolve = expiredOfferToResolve as { offerId: string; orderId: string } | null;
+    if (toResolve) {
+      enqueueOfferExpiry(
+        toResolve.offerId,
+        toResolve.orderId,
+        0
+      ).catch(() => {});
+    }
+    throw err;
+  }
+}
+
+export async function sweepOfflineRiders(): Promise<number> {
+  const cutoff = Date.now() - config.RIDER_OFFLINE_SECONDS * 1000;
+  const staleRiders = await redis.zrangebyscore(RIDER_LAST_SEEN_KEY, '-inf', cutoff);
+  if (staleRiders.length === 0) return 0;
+
+  const pipeline = redis.pipeline();
+  pipeline.zrem(RIDER_GEO_KEY, ...staleRiders);
+  pipeline.zrem(RIDER_LAST_SEEN_KEY, ...staleRiders);
+  await pipeline.exec();
+  return staleRiders.length;
+}

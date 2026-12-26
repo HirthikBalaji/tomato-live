@@ -1,0 +1,58 @@
+import { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import { authenticate, requireRole } from '../auth/auth.service';
+import { askSupport, listDelayedOrders } from './support.service';
+
+const askBodySchema = z.object({
+  order_id: z.string().uuid(),
+  question: z.string().min(1).max(1000),
+});
+
+const delayedQuerySchema = z.object({
+  reason: z
+    .enum([
+      'PAYMENT_PENDING',
+      'RESTAURANT_SLOW',
+      'NO_RIDER_AVAILABLE',
+      'RIDER_EN_ROUTE',
+      'ON_TIME',
+    ])
+    .optional(),
+});
+
+export async function supportRoutes(app: FastifyInstance) {
+  app.post(
+    '/api/support/ask',
+    {
+      preHandler: [authenticate],
+      schema: {
+        tags: ['support'],
+        summary: 'Ask AI support about an order (DB-grounded status, ETA, delay_reason)',
+      },
+    },
+    async (req) => {
+      const body = askBodySchema.parse(req.body);
+      return askSupport({
+        orderId: body.order_id,
+        question: body.question,
+        callerId: req.authUser!.sub,
+        callerRole: req.authUser!.role,
+      });
+    }
+  );
+
+  app.get(
+    '/api/admin/delayed-orders',
+    {
+      preHandler: [authenticate, requireRole('admin')],
+      schema: {
+        tags: ['support', 'admin'],
+        summary: 'List active delayed orders grouped by delay_reason (admin only)',
+      },
+    },
+    async (req) => {
+      const query = delayedQuerySchema.parse(req.query);
+      return listDelayedOrders(query.reason);
+    }
+  );
+}

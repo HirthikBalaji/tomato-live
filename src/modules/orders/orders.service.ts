@@ -1,0 +1,552 @@
+import crypto from 'node:crypto';
+import { PoolClient } from 'pg';
+import { pool, withTxRetry } from '../../db/pool';
+import { AppError } from '../../errors';
+import { UserRole } from '../auth/auth.service';
+import { enqueueCapacityFreed, enqueueOrderDispatch } from '../dispatch/dispatch.queue';
+import { computeEtaSeconds, getRiderSpeedKmh } from '../tracking/eta.service';
+import {
+  clearRiderOrderTracking,
+  getCachedOrderEta,
+  getRiderGeoPosition,
+  publishTrackingEvent,
+  setRiderOrderTracking,
+} from '../tracking/pubsub';
+
+export type OrderStatus =
+  | 'PLACED'
+  | 'ACCEPTED'
+  | 'READY'
+  | 'PICKED_UP'
+  | 'DELIVERED'
+  | 'CANCELLED';
+
+export interface OrderItem {
+  name: string;
+  quantity: number;
+  unit_price: number;
+}
+
+export interface OrderRow {
+  id: string;
+  customer_id: string;
+  restaurant_id: string;
+  rider_id: string | null;
+  status: OrderStatus;
+  payment_status: 'PENDING' | 'SUCCEEDED';
+  items: OrderItem[];
+  total: number;
+  delivery_lat: number;
+  delivery_lng: number;
+  prep_seconds: number;
+  eta_seconds: number | null;
+  placed_at: Date;
+  paid_at: Date | null;
+  accepted_at: Date | null;
+  ready_at: Date | null;
+  assigned_at: Date | null;
+  picked_up_at: Date | null;
+  delivered_at: Date | null;
+  cancelled_at: Date | null;
+  cancel_reason: string | null;
+  updated_at: Date;
+  restaurant_lat?: number;
+  restaurant_lng?: number;
+}
+
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => canonicalJson(v)).join(',')}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys
+    .filter((k) => obj[k] !== undefined)
+    .map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`)
+    .join(',')}}`;
+}
+
+export function hashRequestBody(body: unknown): string {
+  return crypto.createHash('sha256').update(canonicalJson(body)).digest('hex');
+}
+
+export function formatOrderResponse(row: OrderRow, liveEta?: number | null) {
+  return {
+    id: row.id,
+    customer_id: row.customer_id,
+    restaurant_id: row.restaurant_id,
+    rider_id: row.rider_id,
+    status: row.status,
+    payment_status: row.payment_status,
+    items: row.items,
+    total: row.total,
+    delivery_location: {
+      lat: row.delivery_lat,
+      lng: row.delivery_lng,
+    },
+    prep_seconds: row.prep_seconds,
+    eta_seconds: liveEta !== undefined ? liveEta : row.eta_seconds,
+    placed_at: row.placed_at.toISOString(),
+    paid_at: row.paid_at ? row.paid_at.toISOString() : null,
+    accepted_at: row.accepted_at ? row.accepted_at.toISOString() : null,
+    ready_at: row.ready_at ? row.ready_at.toISOString() : null,
+    assigned_at: row.assigned_at ? row.assigned_at.toISOString() : null,
+    picked_up_at: row.picked_up_at ? row.picked_up_at.toISOString() : null,
+    delivered_at: row.delivered_at ? row.delivered_at.toISOString() : null,
+    cancelled_at: row.cancelled_at ? row.cancelled_at.toISOString() : null,
+    cancel_reason: row.cancel_reason,
+  };
+}
+
+async function fetchOrderWithRestaurant(
+  client: PoolClient,
+  orderId: string,
+  forUpdate = false
+): Promise<OrderRow | null> {
+  const lockClause = forUpdate ? 'FOR UPDATE OF o' : '';
+  const res = await client.query<OrderRow>(
+    `SELECT o.*, r.lat AS restaurant_lat, r.lng AS restaurant_lng
+     FROM orders o
+     JOIN restaurants r ON r.id = o.restaurant_id
+     WHERE o.id = $1
+     ${lockClause}`,
+    [orderId]
+  );
+  return res.rows[0] ?? null;
+}
+
+export async function createOrderIdempotent(params: {
+  customerId: string;
+  idempotencyKey: string;
+  rawBodyForHash: unknown;
+  restaurantId: string;
+  items: OrderItem[];
+  deliveryLocation: { lat: number; lng: number };
+  prepSeconds?: number;
+}) {
+  const requestHash = hashRequestBody(params.rawBodyForHash);
+
+  const txResult = await withTxRetry(async (client) => {
+    const insIdem = await client.query<{ key: string }>(
+      `INSERT INTO idempotency_keys (customer_id, key, request_hash)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (customer_id, key) DO NOTHING
+       RETURNING key`,
+      [params.customerId, params.idempotencyKey, requestHash]
+    );
+
+    if (insIdem.rowCount === 0) {
+      const existingRes = await client.query<{
+        request_hash: string;
+        order_id: string | null;
+      }>(
+        `SELECT request_hash, order_id
+         FROM idempotency_keys
+         WHERE customer_id = $1 AND key = $2`,
+        [params.customerId, params.idempotencyKey]
+      );
+      const existing = existingRes.rows[0];
+      if (!existing || existing.request_hash !== requestHash) {
+        throw new AppError(
+          409,
+          'IDEMPOTENCY_CONFLICT',
+          'Idempotency-Key was already used with a different request payload'
+        );
+      }
+      if (!existing.order_id) {
+        throw new AppError(
+          409,
+          'IDEMPOTENCY_CONFLICT',
+          'Concurrent order creation did not complete'
+        );
+      }
+      const existingOrder = await fetchOrderWithRestaurant(client, existing.order_id);
+      if (!existingOrder) {
+        throw new AppError(404, 'ORDER_NOT_FOUND', 'Order not found');
+      }
+      return { order: existingOrder, created: false };
+    }
+
+    const restRes = await client.query<{
+      id: string;
+      lat: number;
+      lng: number;
+      default_prep_seconds: number;
+    }>(
+      `SELECT id, lat, lng, default_prep_seconds FROM restaurants WHERE id = $1`,
+      [params.restaurantId]
+    );
+    const restaurant = restRes.rows[0];
+    if (!restaurant) {
+      throw new AppError(404, 'RESTAURANT_NOT_FOUND', 'Restaurant not found');
+    }
+
+    const total = params.items.reduce(
+      (acc, item) => acc + item.quantity * item.unit_price,
+      0
+    );
+    const prepSeconds = params.prepSeconds ?? restaurant.default_prep_seconds;
+    const initialEta = computeEtaSeconds({
+      status: 'PLACED',
+      restaurant: { lat: restaurant.lat, lng: restaurant.lng },
+      delivery: params.deliveryLocation,
+      prepSeconds,
+    });
+
+    const insertOrder = await client.query<OrderRow>(
+      `INSERT INTO orders (
+         customer_id, restaurant_id, status, payment_status,
+         items, total, delivery_lat, delivery_lng, prep_seconds, eta_seconds
+       )
+       VALUES ($1, $2, 'PLACED', 'PENDING', $3::jsonb, $4, $5, $6, $7, $8)
+       RETURNING *`,
+      [
+        params.customerId,
+        params.restaurantId,
+        JSON.stringify(params.items),
+        total,
+        params.deliveryLocation.lat,
+        params.deliveryLocation.lng,
+        prepSeconds,
+        initialEta,
+      ]
+    );
+    const createdOrder = insertOrder.rows[0];
+    createdOrder.restaurant_lat = restaurant.lat;
+    createdOrder.restaurant_lng = restaurant.lng;
+
+    await client.query(
+      `UPDATE idempotency_keys SET order_id = $1 WHERE customer_id = $2 AND key = $3`,
+      [createdOrder.id, params.customerId, params.idempotencyKey]
+    );
+
+    await client.query(
+      `INSERT INTO order_events (order_id, from_status, to_status, actor_id, actor_role, metadata)
+       VALUES ($1, NULL, 'PLACED', $2, 'customer', $3::jsonb)`,
+      [
+        createdOrder.id,
+        params.customerId,
+        JSON.stringify({ total, item_count: params.items.length }),
+      ]
+    );
+
+    return { order: createdOrder, created: true };
+  });
+
+  if (txResult.created) {
+    await publishTrackingEvent({
+      type: 'status',
+      order_id: txResult.order.id,
+      status: txResult.order.status,
+      eta_seconds: txResult.order.eta_seconds,
+      rider_id: null,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  return txResult;
+}
+
+export async function getOrderForActor(
+  orderId: string,
+  actorId: string,
+  actorRole: UserRole
+) {
+  const res = await pool.query<OrderRow>(
+    `SELECT o.*, r.lat AS restaurant_lat, r.lng AS restaurant_lng
+     FROM orders o
+     JOIN restaurants r ON r.id = o.restaurant_id
+     WHERE o.id = $1`,
+    [orderId]
+  );
+  const order = res.rows[0];
+  if (!order) {
+    throw new AppError(404, 'ORDER_NOT_FOUND', 'Order not found');
+  }
+
+  if (actorRole === 'customer' && order.customer_id !== actorId) {
+    throw new AppError(403, 'FORBIDDEN', 'You do not own this order');
+  }
+  if (actorRole === 'restaurant' && order.restaurant_id !== actorId) {
+    throw new AppError(403, 'FORBIDDEN', 'Order belongs to another restaurant');
+  }
+  if (actorRole === 'rider' && order.rider_id !== actorId) {
+    throw new AppError(403, 'FORBIDDEN', 'Order is not assigned to you');
+  }
+
+  const cachedEta = await getCachedOrderEta(order.id);
+  const liveEta =
+    order.status === 'DELIVERED' || order.status === 'CANCELLED'
+      ? order.eta_seconds
+      : cachedEta ?? order.eta_seconds;
+
+  return formatOrderResponse(order, liveEta);
+}
+
+export async function transitionOrderStatus(params: {
+  orderId: string;
+  targetStatus: 'ACCEPTED' | 'READY' | 'PICKED_UP' | 'DELIVERED' | 'CANCELLED';
+  actorId: string;
+  actorRole: UserRole;
+  reason?: string;
+}) {
+  let releasedRiderId: string | null = null;
+  let shouldEnqueueDispatch = false;
+
+  const updatedOrder = await withTxRetry(async (client) => {
+    const order = await fetchOrderWithRestaurant(client, params.orderId, true);
+    if (!order) {
+      throw new AppError(404, 'ORDER_NOT_FOUND', 'Order not found');
+    }
+
+    // Ownership checks
+    if (params.actorRole === 'customer' && order.customer_id !== params.actorId) {
+      throw new AppError(403, 'FORBIDDEN', 'Customer does not own this order');
+    }
+    if (params.actorRole === 'restaurant' && order.restaurant_id !== params.actorId) {
+      throw new AppError(403, 'FORBIDDEN', 'Restaurant does not own this order');
+    }
+    if (
+      params.actorRole === 'rider' &&
+      order.rider_id !== null &&
+      order.rider_id !== params.actorId
+    ) {
+      throw new AppError(403, 'FORBIDDEN', 'Order is assigned to a different rider');
+    }
+
+    const from = order.status;
+    const to = params.targetStatus;
+
+    if (to === 'ACCEPTED') {
+      if (params.actorRole !== 'restaurant') {
+        throw new AppError(403, 'FORBIDDEN', 'Only the restaurant can accept an order');
+      }
+      if (from !== 'PLACED') {
+        throw new AppError(
+          409,
+          'ILLEGAL_TRANSITION',
+          `Cannot transition order from ${from} to ACCEPTED`
+        );
+      }
+      if (order.payment_status !== 'SUCCEEDED') {
+        throw new AppError(
+          409,
+          'PAYMENT_REQUIRED',
+          'Order cannot be accepted before payment has succeeded'
+        );
+      }
+    } else if (to === 'READY') {
+      if (params.actorRole !== 'restaurant') {
+        throw new AppError(403, 'FORBIDDEN', 'Only the restaurant can mark an order READY');
+      }
+      if (from !== 'ACCEPTED') {
+        throw new AppError(
+          409,
+          'ILLEGAL_TRANSITION',
+          `Cannot transition order from ${from} to READY`
+        );
+      }
+      shouldEnqueueDispatch = true;
+    } else if (to === 'PICKED_UP') {
+      if (params.actorRole !== 'rider') {
+        throw new AppError(403, 'FORBIDDEN', 'Only the assigned rider can set PICKED_UP');
+      }
+      if (from !== 'READY') {
+        throw new AppError(
+          409,
+          'ILLEGAL_TRANSITION',
+          `Cannot transition order from ${from} to PICKED_UP`
+        );
+      }
+      if (order.rider_id !== params.actorId) {
+        throw new AppError(
+          409,
+          'RIDER_NOT_ASSIGNED',
+          'Order is not assigned to this rider'
+        );
+      }
+    } else if (to === 'DELIVERED') {
+      if (params.actorRole !== 'rider') {
+        throw new AppError(403, 'FORBIDDEN', 'Only the assigned rider can set DELIVERED');
+      }
+      if (from !== 'PICKED_UP') {
+        throw new AppError(
+          409,
+          'ILLEGAL_TRANSITION',
+          `Cannot transition order from ${from} to DELIVERED`
+        );
+      }
+      if (order.rider_id !== params.actorId) {
+        throw new AppError(
+          409,
+          'RIDER_NOT_ASSIGNED',
+          'Order is not assigned to this rider'
+        );
+      }
+    } else if (to === 'CANCELLED') {
+      if (params.actorRole === 'rider') {
+        throw new AppError(403, 'FORBIDDEN', 'Riders cannot cancel orders');
+      }
+      if (params.actorRole === 'customer') {
+        if (from !== 'PLACED' && from !== 'ACCEPTED') {
+          throw new AppError(
+            409,
+            'ILLEGAL_TRANSITION',
+            `Customer cannot cancel order in status ${from}`
+          );
+        }
+      } else if (params.actorRole === 'restaurant' || params.actorRole === 'admin') {
+        if (from !== 'PLACED' && from !== 'ACCEPTED' && from !== 'READY') {
+          throw new AppError(
+            409,
+            'ILLEGAL_TRANSITION',
+            `Cannot cancel order in status ${from}`
+          );
+        }
+      }
+    }
+
+    const riderLoc = order.rider_id
+      ? await getRiderGeoPosition(order.rider_id)
+      : null;
+    const riderSpeed = order.rider_id
+      ? await getRiderSpeedKmh(order.rider_id)
+      : null;
+
+    const now = new Date();
+    const newEta = computeEtaSeconds(
+      {
+        status: to,
+        restaurant: { lat: order.restaurant_lat!, lng: order.restaurant_lng! },
+        delivery: { lat: order.delivery_lat, lng: order.delivery_lng },
+        riderLocation: riderLoc,
+        riderSpeedKmh: riderSpeed,
+        prepSeconds: order.prep_seconds,
+        acceptedAt: to === 'ACCEPTED' ? now : order.accepted_at,
+      },
+      now.getTime()
+    );
+
+    const updRes = await client.query<OrderRow>(
+      `UPDATE orders
+       SET status = $1,
+           eta_seconds = $2,
+           accepted_at = CASE WHEN $1 = 'ACCEPTED' THEN now() ELSE accepted_at END,
+           ready_at = CASE WHEN $1 = 'READY' THEN now() ELSE ready_at END,
+           picked_up_at = CASE WHEN $1 = 'PICKED_UP' THEN now() ELSE picked_up_at END,
+           delivered_at = CASE WHEN $1 = 'DELIVERED' THEN now() ELSE delivered_at END,
+           cancelled_at = CASE WHEN $1 = 'CANCELLED' THEN now() ELSE cancelled_at END,
+           cancel_reason = CASE WHEN $1 = 'CANCELLED' THEN COALESCE($3, cancel_reason) ELSE cancel_reason END,
+           updated_at = now()
+       WHERE id = $4 AND status = $5
+       RETURNING *`,
+      [to, newEta, params.reason ?? null, order.id, from]
+    );
+
+    if (updRes.rowCount === 0) {
+      throw new AppError(
+        409,
+        'ILLEGAL_TRANSITION',
+        `Concurrent status modification prevented transition from ${from} to ${to}`
+      );
+    }
+
+    const updated = updRes.rows[0];
+    updated.restaurant_lat = order.restaurant_lat;
+    updated.restaurant_lng = order.restaurant_lng;
+
+    // Lock order -> offers -> riders to release capacity exactly once on DELIVERED or CANCELLED
+    if (to === 'DELIVERED' || to === 'CANCELLED') {
+      const offerRes = await client.query<{
+        id: string;
+        rider_id: string;
+        status: string;
+        capacity_released: boolean;
+      }>(
+        `SELECT id, rider_id, status, capacity_released
+         FROM offers
+         WHERE order_id = $1 AND status IN ('PENDING', 'ACCEPTED')
+         FOR UPDATE`,
+        [order.id]
+      );
+
+      for (const offer of offerRes.rows) {
+        if (!offer.capacity_released) {
+          await client.query(
+            `UPDATE offers
+             SET status = CASE WHEN status = 'PENDING' AND $1 = 'CANCELLED' THEN 'CANCELLED' ELSE status END,
+                 capacity_released = true,
+                 resolved_at = COALESCE(resolved_at, now())
+             WHERE id = $2`,
+            [to, offer.id]
+          );
+          await client.query(
+            `UPDATE riders SET load = load - 1 WHERE id = $1`,
+            [offer.rider_id]
+          );
+          releasedRiderId = offer.rider_id;
+        }
+      }
+    }
+
+    await client.query(
+      `INSERT INTO order_events (order_id, from_status, to_status, actor_id, actor_role, metadata)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+      [
+        order.id,
+        from,
+        to,
+        params.actorId,
+        params.actorRole,
+        JSON.stringify(params.reason ? { reason: params.reason } : {}),
+      ]
+    );
+
+    return updated;
+  });
+
+  // Update Redis tracking state and pub/sub after commit
+  if (updatedOrder.status === 'DELIVERED' || updatedOrder.status === 'CANCELLED') {
+    await clearRiderOrderTracking(updatedOrder.rider_id, updatedOrder.id);
+  } else if (updatedOrder.rider_id) {
+    await setRiderOrderTracking(updatedOrder.rider_id, {
+      order_id: updatedOrder.id,
+      status: updatedOrder.status,
+      restaurant_lat: updatedOrder.restaurant_lat!,
+      restaurant_lng: updatedOrder.restaurant_lng!,
+      delivery_lat: updatedOrder.delivery_lat,
+      delivery_lng: updatedOrder.delivery_lng,
+      prep_seconds: updatedOrder.prep_seconds,
+      accepted_at: updatedOrder.accepted_at
+        ? updatedOrder.accepted_at.toISOString()
+        : new Date().toISOString(),
+    });
+  }
+
+  const riderPos = updatedOrder.rider_id
+    ? await getRiderGeoPosition(updatedOrder.rider_id)
+    : null;
+
+  await publishTrackingEvent({
+    type: 'status',
+    order_id: updatedOrder.id,
+    status: updatedOrder.status,
+    eta_seconds: updatedOrder.eta_seconds,
+    rider_id: updatedOrder.rider_id,
+    location: riderPos,
+    timestamp: new Date().toISOString(),
+  });
+
+  if (shouldEnqueueDispatch) {
+    await enqueueOrderDispatch(updatedOrder.id);
+  }
+
+  if (releasedRiderId) {
+    await enqueueCapacityFreed(releasedRiderId);
+  }
+
+  return formatOrderResponse(updatedOrder);
+}
