@@ -19,11 +19,15 @@ const envSchema = z.object({
     .transform((v) => v === 'true'),
   LLM_API_KEY: z.string().optional().default(''),
   NVIDIA_API_KEY: z.string().optional().default(''),
-  LLM_MODEL: z.string().optional().default('meta/llama-3.3-70b-instruct'),
+  LLM_MODEL: z
+    .string()
+    .optional()
+    .default('qwen/qwen4-35b-a3b'),
   LLM_BASE_URL: z
     .string()
     .optional()
     .default('https://integrate.api.nvidia.com/v1'),
+  LLM_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
   ADMIN_EMAIL: z.string().email().optional().or(z.literal('')).default(''),
   ADMIN_PASSWORD: z.string().optional().default(''),
   DISPATCH_RADIUS_METERS: z.coerce.number().positive().default(5000),

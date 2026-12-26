@@ -495,9 +495,10 @@ async function callLlmSupport(params: {
         'You are Tomato Live customer support.',
         'Always call get_order_status first (and optionally get_order_events) before answering.',
         'After tool calls, DO NOT write free-form prose.',
-        `Respond ONLY with valid JSON: {"explanation_code":"<CODE>","facts":["<FACT>",...]}.`,
+        'Respond ONLY with JSON: {"explanation_code":"<CODE>","facts":["<FACT_KEY>",...]}.',
         `Approved explanation_code values: ${APPROVED_EXPLANATIONS.join(', ')}.`,
-        `Approved facts values: ${APPROVED_FACTS.join(', ')}.`,
+        `facts must ONLY be an array of exact enum keys from: ${APPROVED_FACTS.join(', ')} (do NOT include values, numbers, or descriptions).`,
+        'Example: {"explanation_code":"AWAITING_PAYMENT","facts":["STATUS","ETA","PAYMENT_STATUS"]}.',
       ].join(' '),
     },
     {
@@ -508,7 +509,7 @@ async function callLlmSupport(params: {
 
   for (let round = 0; round < 3; round++) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
+    const timer = setTimeout(() => controller.abort(), config.LLM_TIMEOUT_MS);
     let data: {
       choices?: Array<{ message?: LlmMessage }>;
     };
