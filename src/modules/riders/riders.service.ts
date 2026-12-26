@@ -472,6 +472,60 @@ export async function rejectRiderOffer(
   };
 }
 
+export type RiderAvailability = 'AVAILABLE' | 'ON_BREAK' | 'OFFLINE';
+
+export async function setRiderAvailability(
+  riderId: string,
+  availability: RiderAvailability,
+  isDemo = false
+): Promise<{
+  rider_id: string;
+  availability: RiderAvailability;
+  load: number;
+  capacity: number;
+}> {
+  const res = await pool.query<{
+    id: string;
+    availability: RiderAvailability;
+    load: number;
+    capacity: number;
+  }>(
+    `UPDATE riders
+     SET availability = $1
+     WHERE id = $2
+     RETURNING id, availability, load, capacity`,
+    [availability, riderId]
+  );
+
+  if (res.rowCount === 0) {
+    throw new AppError(404, 'RIDER_NOT_FOUND', 'Rider not found');
+  }
+
+  const row = res.rows[0];
+  if (availability === 'OFFLINE') {
+    const pipeline = redis.pipeline();
+    pipeline.zrem(getRiderGeoKey(isDemo), riderId);
+    pipeline.zrem(getRiderLastSeenKey(isDemo), riderId);
+    await pipeline.exec();
+  } else if (availability === 'AVAILABLE' && row.load < row.capacity) {
+    await enqueueCapacityFreed(riderId);
+  }
+
+  publishOpsEventAsync({
+    type: 'rider_availability',
+    rider_id: riderId,
+    availability,
+    timestamp: new Date().toISOString(),
+  });
+
+  return {
+    rider_id: row.id,
+    availability: row.availability,
+    load: row.load,
+    capacity: row.capacity,
+  };
+}
+
 async function sweepKeyPair(geoKey: string, lastSeenKey: string, cutoff: number): Promise<number> {
   const staleRiders = await redis.zrangebyscore(lastSeenKey, '-inf', cutoff);
   if (staleRiders.length === 0) return 0;

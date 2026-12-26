@@ -15,6 +15,7 @@ export interface DispatchTraceCandidate {
   reason:
     | 'chosen'
     | 'offline'
+    | 'on_break'
     | 'excluded'
     | 'at_capacity'
     | 'not_batch_compatible'

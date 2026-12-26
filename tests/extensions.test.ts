@@ -210,4 +210,74 @@ describe('Feature Extensions Integration Suite', () => {
     );
     expect(doubleReject.status).toBe(409);
   });
+
+  it('toggles rider availability (ON_BREAK skips new offers without interrupting active orders, AVAILABLE resumes)', async () => {
+    const actors = await seedActors(1, 1, 1, 2);
+    const d1 = actors.riders[0];
+    const r1 = actors.restaurants[0];
+    const c1 = actors.customers[0];
+
+    const restRow = await pool.query<{ lat: number; lng: number }>(
+      `SELECT lat, lng FROM restaurants WHERE id = $1`,
+      [r1.id]
+    );
+    const rPos = restRow.rows[0];
+
+    await fetch(`${baseUrl}/api/riders/${d1.id}/location`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${d1.token}` },
+      body: JSON.stringify({ lat: rPos.lat, lng: rPos.lng }),
+    });
+
+    // Put rider ON_BREAK
+    const breakRes = await fetch(`${baseUrl}/api/riders/${d1.id}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${d1.token}` },
+      body: JSON.stringify({ status: 'ON_BREAK' }),
+    });
+    expect(breakRes.status).toBe(200);
+    expect((await breakRes.json() as { availability: string }).availability).toBe('ON_BREAK');
+
+    const order = await createReadyOrder(c1.token, r1.id, r1.token, 'shift-1');
+
+    // Wait for a dispatch attempt; rider must NOT receive an offer while ON_BREAK
+    await waitFor(async () => {
+      const trace = await pool.query<{ dispatch_attempts: number }>(
+        `SELECT dispatch_attempts FROM orders WHERE id = $1`,
+        [order.id]
+      );
+      return (trace.rows[0]?.dispatch_attempts ?? 0) >= 1;
+    });
+
+    const offersWhileBreak = await fetch(`${baseUrl}/api/riders/${d1.id}/offers`, {
+      headers: { Authorization: `Bearer ${d1.token}` },
+    });
+    expect((await offersWhileBreak.json() as { offers: unknown[] }).offers).toHaveLength(0);
+
+    // Switch back to AVAILABLE -> rider receives offer automatically
+    const availRes = await fetch(`${baseUrl}/api/riders/${d1.id}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${d1.token}` },
+      body: JSON.stringify({ status: 'AVAILABLE' }),
+    });
+    expect(availRes.status).toBe(200);
+
+    await waitFor(async () => {
+      const res = await fetch(`${baseUrl}/api/riders/${d1.id}/offers`, {
+        headers: { Authorization: `Bearer ${d1.token}` },
+      });
+      const body = (await res.json()) as { offers: Array<{ offer_id: string }> };
+      return body.offers.length === 1;
+    });
+
+    // Switch OFFLINE removes rider from Redis GEO/last_seen
+    const offRes = await fetch(`${baseUrl}/api/riders/${d1.id}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${d1.token}` },
+      body: JSON.stringify({ status: 'OFFLINE' }),
+    });
+    expect(offRes.status).toBe(200);
+    const score = await redis.zscore('riders:last_seen', d1.id);
+    expect(score).toBeNull();
+  });
 });

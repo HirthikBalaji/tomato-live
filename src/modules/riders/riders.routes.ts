@@ -7,6 +7,7 @@ import {
   getPendingRiderOffers,
   pingRiderLocation,
   rejectRiderOffer,
+  setRiderAvailability,
 } from './riders.service';
 
 const rejectBodySchema = z
@@ -14,6 +15,10 @@ const rejectBodySchema = z
     reason: z.string().max(200).optional(),
   })
   .optional();
+
+const shiftStatusBodySchema = z.object({
+  status: z.enum(['AVAILABLE', 'ON_BREAK', 'OFFLINE']),
+});
 
 const riderParamsSchema = z.object({
   id: z.string().uuid(),
@@ -99,6 +104,23 @@ export async function riderRoutes(app: FastifyInstance) {
       assertRiderOwnership(req.authUser!.sub, id);
       const body = rejectBodySchema.parse(req.body);
       return rejectRiderOffer(id, offerId, body?.reason);
+    }
+  );
+
+  app.post(
+    '/api/riders/:id/status',
+    {
+      preHandler: [authenticate, requireRole('rider')],
+      schema: {
+        tags: ['riders'],
+        summary: 'Toggle rider shift availability (AVAILABLE, ON_BREAK, OFFLINE)',
+      },
+    },
+    async (req) => {
+      const { id } = riderParamsSchema.parse(req.params);
+      assertRiderOwnership(req.authUser!.sub, id);
+      const body = shiftStatusBodySchema.parse(req.body);
+      return setRiderAvailability(id, body.status, Boolean(req.authUser!.is_demo));
     }
   );
 }

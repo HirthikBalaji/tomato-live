@@ -158,15 +158,19 @@ async function rankCandidatesWithTrace(
     id: string;
     load: number;
     capacity: number;
+    availability: string;
   }>(
-    `SELECT id, load, capacity
+    `SELECT id, load, capacity, availability
      FROM riders
      WHERE id = ANY($1::uuid[]) AND is_demo = $2`,
     [eligibleGeoIds, isDemo]
   );
 
   const riderMetaMap = new Map(
-    ridersRes.rows.map((r) => [r.id, { load: r.load, capacity: r.capacity }])
+    ridersRes.rows.map((r) => [
+      r.id,
+      { load: r.load, capacity: r.capacity, availability: r.availability },
+    ])
   );
   const loadedIds = ridersRes.rows
     .filter((r) => r.load > 0 && r.load < r.capacity)
@@ -210,7 +214,19 @@ async function rankCandidatesWithTrace(
 
   for (const rid of eligibleGeoIds) {
     const rider = riderMetaMap.get(rid);
-    if (!rider || rider.load >= rider.capacity) {
+    if (!rider) {
+      preSkipReasons.set(rid, 'offline');
+      continue;
+    }
+    if (rider.availability === 'OFFLINE') {
+      preSkipReasons.set(rid, 'offline');
+      continue;
+    }
+    if (rider.availability === 'ON_BREAK') {
+      preSkipReasons.set(rid, 'on_break');
+      continue;
+    }
+    if (rider.load >= rider.capacity) {
       preSkipReasons.set(rid, 'at_capacity');
       continue;
     }
@@ -359,7 +375,10 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
           const reserveRes = await client.query<{ id: string }>(
             `UPDATE riders
              SET load = load + 1
-             WHERE id = $1 AND is_demo = $2 AND load < capacity
+             WHERE id = $1
+               AND is_demo = $2
+               AND load < capacity
+               AND availability = 'AVAILABLE'
              RETURNING id`,
             [riderId, isDemo]
           );
