@@ -350,8 +350,12 @@
     const riderMarkers = new Map();
     const orderMarkers = new Map();
     const assignLines = new Map();
-    const heatmapLayer = L.layerGroup().addTo(map);
-    const replayLayer = L.layerGroup().addTo(map);
+    const heatmapLayer = typeof L.layerGroup === 'function'
+      ? L.layerGroup().addTo(map)
+      : { clearLayers() {} };
+    const replayLayer = typeof L.layerGroup === 'function'
+      ? L.layerGroup().addTo(map)
+      : { clearLayers() {} };
     let heatmapEnabled = false;
     let replayData = null;
     let replayTimer = null;
