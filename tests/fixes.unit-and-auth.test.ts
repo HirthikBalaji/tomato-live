@@ -4,7 +4,11 @@ import { buildApp } from '../src/app';
 import { config } from '../src/config';
 import { pool } from '../src/db/pool';
 import { closeDispatchQueue } from '../src/modules/dispatch/dispatch.queue';
-import { answerContradictsOrder } from '../src/modules/support/support.service';
+import {
+  APPROVED_EXPLANATIONS,
+  parseAndValidateSupportChoice,
+  renderTemplatedSupportAnswer,
+} from '../src/modules/support/support.service';
 import { trackingBroker } from '../src/modules/tracking/tracking.routes';
 import { redis } from '../src/redis/client';
 import { resetTestState, signWebhook } from './helpers';
@@ -33,15 +37,55 @@ describe('Fixes: Contradiction guard & Admin seeding', () => {
     await pool.end();
   });
 
-  it('rejects contradictory status phrasings for READY orders and falls back to template', async () => {
-    expect(answerContradictsOrder('Your order is DELIVERED', 'READY', 'ON_TIME')).toBe(true);
-    expect(answerContradictsOrder('Your order was delivered', 'READY', 'ON_TIME')).toBe(true);
-    expect(answerContradictsOrder('Your food has been picked up', 'READY', 'ON_TIME')).toBe(true);
-    expect(
-      answerContradictsOrder('Your order is READY and waiting to be picked up.', 'READY', 'ON_TIME')
-    ).toBe(false);
+  it('never renders "on its way" or "arrived at your door" for a READY order and falls back on invalid LLM output', async () => {
+    // Reject all incompatible choices or free-form prose for a READY order
+    for (const bad of [
+      'Your order is on its way',
+      'Your food has arrived at your door',
+      'Your order is DELIVERED',
+      'Your food has been picked up',
+      JSON.stringify({ explanation_code: 'RIDER_HEADING_TO_CUSTOMER', facts: ['STATUS'] }),
+      JSON.stringify({ explanation_code: 'ORDER_COMPLETED', facts: ['STATUS'] }),
+    ]) {
+      expect(
+        parseAndValidateSupportChoice(bad, {
+          status: 'READY',
+          paymentStatus: 'SUCCEEDED',
+          riderId: null,
+          delayReason: 'ON_TIME',
+        })
+      ).toBeNull();
+    }
 
-    // End-to-end askSupport fallback when LLM claims DELIVERED for a READY order
+    // Exhaustively verify no approved explanation for READY (with or without rider) renders those phrases
+    for (const riderId of [null, 'rider-1']) {
+      for (const code of APPROVED_EXPLANATIONS) {
+        const choice = parseAndValidateSupportChoice(
+          JSON.stringify({ explanation_code: code, facts: ['STATUS', 'ETA', 'DELAY_REASON'] }),
+          {
+            status: 'READY',
+            paymentStatus: 'SUCCEEDED',
+            riderId,
+            delayReason: 'ON_TIME',
+          }
+        );
+        if (choice) {
+          const rendered = renderTemplatedSupportAnswer({
+            explanationCode: choice.explanation_code,
+            facts: choice.facts,
+            status: 'READY',
+            paymentStatus: 'SUCCEEDED',
+            riderId,
+            eta: 420,
+            delayReason: 'ON_TIME',
+          }).toLowerCase();
+          expect(rendered).not.toContain('on its way');
+          expect(rendered).not.toContain('arrived at your door');
+        }
+      }
+    }
+
+    // End-to-end askSupport fallback when LLM returns "on its way and arrived at your door" for READY order
     const actorsRes = await fetch(`${baseUrl}/api/eval/actors`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -109,7 +153,7 @@ describe('Fixes: Contradiction guard & Admin seeding', () => {
               {
                 message: {
                   role: 'assistant',
-                  content: 'Your food has been picked up and your order was delivered.',
+                  content: 'Your food is on its way and has arrived at your door.',
                 },
               },
             ],
@@ -132,11 +176,12 @@ describe('Fixes: Contradiction guard & Admin seeding', () => {
     config.LLM_API_KEY = prevKey;
 
     expect(askRes.status).toBe(200);
+    expect(askRes.headers.get('x-support-source')).toBe('fallback');
     const askJson = (await askRes.json()) as { answer: string; status: string };
     expect(askJson.status).toBe('READY');
     expect(askJson.answer).toContain('READY');
-    expect(askJson.answer.toLowerCase()).not.toContain('delivered');
-    expect(askJson.answer.toLowerCase()).not.toContain('picked up');
+    expect(askJson.answer.toLowerCase()).not.toContain('on its way');
+    expect(askJson.answer.toLowerCase()).not.toContain('arrived at your door');
   });
 
   it('seeds admin from ADMIN_EMAIL and ADMIN_PASSWORD and allows admin login', async () => {

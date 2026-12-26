@@ -9,8 +9,8 @@ import {
   startDispatchWorker,
 } from '../src/modules/dispatch/dispatch.worker';
 import {
-  answerContradictsOrder,
   computeDelayReason,
+  parseAndValidateSupportChoice,
 } from '../src/modules/support/support.service';
 import { computeEtaSeconds, haversineMeters } from '../src/modules/tracking/eta.service';
 import { trackingBroker } from '../src/modules/tracking/tracking.routes';
@@ -380,15 +380,28 @@ describe('Phase 4: SSE Tracking, ETA & AI Support', () => {
       )
     ).toBe('RIDER_EN_ROUTE');
 
-    // Contradiction check guards DB truth when LLM hallucinates
-    expect(answerContradictsOrder('Your order status is DELIVERED.', 'PLACED', 'PAYMENT_PENDING')).toBe(
-      true
-    );
-    expect(answerContradictsOrder('Reason is RESTAURANT_SLOW.', 'PLACED', 'PAYMENT_PENDING')).toBe(
-      true
-    );
+    // Invalid/contradictory structured choices or free-form prose fall back to template
+    expect(
+      parseAndValidateSupportChoice('Your order status is DELIVERED.', {
+        status: 'PLACED',
+        paymentStatus: 'PENDING',
+        riderId: null,
+        delayReason: 'PAYMENT_PENDING',
+      })
+    ).toBeNull();
+    expect(
+      parseAndValidateSupportChoice(
+        JSON.stringify({ explanation_code: 'ORDER_COMPLETED', facts: ['STATUS'] }),
+        {
+          status: 'PLACED',
+          paymentStatus: 'PENDING',
+          riderId: null,
+          delayReason: 'PAYMENT_PENDING',
+        }
+      )
+    ).toBeNull();
 
-    // Mock LLM tool-calling flow when LLM_API_KEY is configured
+    // Mock LLM tool-calling flow returning structured choice when LLM_API_KEY is configured
     const prevKey = config.LLM_API_KEY;
     config.LLM_API_KEY = 'test-key';
     const realFetch = globalThis.fetch;
@@ -427,7 +440,10 @@ describe('Phase 4: SSE Tracking, ETA & AI Support', () => {
               {
                 message: {
                   role: 'assistant',
-                  content: 'Your order is currently PLACED waiting for payment.',
+                  content: JSON.stringify({
+                    explanation_code: 'AWAITING_PAYMENT',
+                    facts: ['STATUS', 'ETA', 'PAYMENT_STATUS'],
+                  }),
                 },
               },
             ],
@@ -447,12 +463,14 @@ describe('Phase 4: SSE Tracking, ETA & AI Support', () => {
       body: JSON.stringify({ order_id: order.id, question: 'Order status?' }),
     });
     expect(llmRes.status).toBe(200);
+    expect(llmRes.headers.get('x-support-source')).toBe('llm');
     const llmJson = (await llmRes.json()) as {
       answer: string;
       status: string;
       delay_reason: string;
     };
     expect(llmJson.answer).toContain('PLACED');
+    expect(llmJson.answer).toContain('Payment status: PENDING');
     expect(llmJson.status).toBe('PLACED');
     expect(llmJson.delay_reason).toBe('PAYMENT_PENDING');
 

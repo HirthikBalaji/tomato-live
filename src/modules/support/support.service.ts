@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import { config } from '../../config';
 import { pool } from '../../db/pool';
 import { AppError } from '../../errors';
@@ -178,106 +179,243 @@ async function loadOwnedOrderEvents(
   }));
 }
 
+export const APPROVED_EXPLANATIONS = [
+  'AWAITING_PAYMENT',
+  'KITCHEN_PREPARING',
+  'KITCHEN_DELAYED',
+  'WAITING_FOR_RIDER',
+  'SEARCHING_FOR_RIDER',
+  'RIDER_HEADING_TO_RESTAURANT',
+  'RIDER_HEADING_TO_CUSTOMER',
+  'ORDER_COMPLETED',
+  'ORDER_CANCELLED',
+] as const;
+
+export type ExplanationCode = (typeof APPROVED_EXPLANATIONS)[number];
+
+export const APPROVED_FACTS = [
+  'STATUS',
+  'ETA',
+  'DELAY_REASON',
+  'PAYMENT_STATUS',
+  'RIDER_ASSIGNED',
+  'EVENT_HISTORY',
+] as const;
+
+export type SupportFact = (typeof APPROVED_FACTS)[number];
+
+export const SupportChoiceSchema = z.object({
+  explanation_code: z.enum(APPROVED_EXPLANATIONS),
+  facts: z
+    .array(z.enum(APPROVED_FACTS))
+    .min(1)
+    .max(6)
+    .optional()
+    .default(['STATUS', 'ETA']),
+});
+
+export type SupportChoice = z.infer<typeof SupportChoiceSchema>;
+
+export function getAllowedExplanations(params: {
+  status: string;
+  paymentStatus: string;
+  riderId: string | null;
+  delayReason: DelayReason;
+}): ExplanationCode[] {
+  if (params.status === 'CANCELLED') return ['ORDER_CANCELLED'];
+  if (params.status === 'DELIVERED') return ['ORDER_COMPLETED'];
+  if (params.paymentStatus !== 'SUCCEEDED') return ['AWAITING_PAYMENT'];
+
+  if (params.status === 'PLACED' || params.status === 'ACCEPTED') {
+    return params.delayReason === 'RESTAURANT_SLOW'
+      ? ['KITCHEN_DELAYED', 'KITCHEN_PREPARING']
+      : ['KITCHEN_PREPARING', 'KITCHEN_DELAYED'];
+  }
+
+  if (params.status === 'READY') {
+    if (params.riderId) {
+      return ['RIDER_HEADING_TO_RESTAURANT'];
+    }
+    return ['WAITING_FOR_RIDER', 'SEARCHING_FOR_RIDER'];
+  }
+
+  if (params.status === 'PICKED_UP') {
+    return ['RIDER_HEADING_TO_CUSTOMER'];
+  }
+
+  return ['KITCHEN_PREPARING'];
+}
+
+export function getDefaultExplanation(params: {
+  status: string;
+  paymentStatus: string;
+  riderId: string | null;
+  delayReason: DelayReason;
+}): ExplanationCode {
+  if (params.status === 'CANCELLED') return 'ORDER_CANCELLED';
+  if (params.status === 'DELIVERED') return 'ORDER_COMPLETED';
+  if (params.paymentStatus !== 'SUCCEEDED') return 'AWAITING_PAYMENT';
+  if (params.status === 'PLACED' || params.status === 'ACCEPTED') {
+    return params.delayReason === 'RESTAURANT_SLOW'
+      ? 'KITCHEN_DELAYED'
+      : 'KITCHEN_PREPARING';
+  }
+  if (params.status === 'READY') {
+    if (params.riderId) return 'RIDER_HEADING_TO_RESTAURANT';
+    return params.delayReason === 'NO_RIDER_AVAILABLE'
+      ? 'SEARCHING_FOR_RIDER'
+      : 'WAITING_FOR_RIDER';
+  }
+  if (params.status === 'PICKED_UP') return 'RIDER_HEADING_TO_CUSTOMER';
+  return 'KITCHEN_PREPARING';
+}
+
+function formatEtaText(eta: number | null): string {
+  if (eta === null) return 'unavailable';
+  if (eta === 0) return '0 minutes';
+  return `approximately ${Math.max(1, Math.round(eta / 60))} minute(s) (${eta}s)`;
+}
+
+export function renderTemplatedSupportAnswer(params: {
+  explanationCode: ExplanationCode;
+  facts: SupportFact[];
+  status: string;
+  paymentStatus: string;
+  riderId: string | null;
+  eta: number | null;
+  delayReason: DelayReason;
+  eventCount?: number;
+}): string {
+  const { status, eta, delayReason } = params;
+  const parts: string[] = [];
+
+  switch (params.explanationCode) {
+    case 'AWAITING_PAYMENT':
+      parts.push(
+        `Your order is currently in status ${status} and awaiting payment confirmation. Once payment succeeds, the restaurant can accept it.`
+      );
+      break;
+    case 'KITCHEN_PREPARING':
+      parts.push(
+        `Your order is currently in status ${status} and the restaurant is preparing it.`
+      );
+      break;
+    case 'KITCHEN_DELAYED':
+      parts.push(
+        `Your order is currently in status ${status}. Preparation is taking longer than expected (${delayReason}).`
+      );
+      break;
+    case 'WAITING_FOR_RIDER':
+      parts.push(
+        `Your order is currently ${status} at the restaurant and waiting for a nearby rider to accept the delivery offer.`
+      );
+      break;
+    case 'SEARCHING_FOR_RIDER':
+      parts.push(
+        `Your order is currently ${status} at the restaurant, and dispatch is actively searching for an available nearby rider (${delayReason}).`
+      );
+      break;
+    case 'RIDER_HEADING_TO_RESTAURANT':
+      parts.push(
+        `Your order is currently ${status} at the restaurant with a rider assigned for pickup.`
+      );
+      break;
+    case 'RIDER_HEADING_TO_CUSTOMER':
+      parts.push(
+        `Your order is currently ${status} and your rider is en route to your delivery location (${delayReason}).`
+      );
+      break;
+    case 'ORDER_COMPLETED':
+      parts.push(`Your order has been ${status} (${delayReason}).`);
+      break;
+    case 'ORDER_CANCELLED':
+      parts.push(`Your order has been ${status}.`);
+      break;
+  }
+
+  if (
+    status !== 'DELIVERED' &&
+    status !== 'CANCELLED' &&
+    params.facts.includes('ETA')
+  ) {
+    parts.push(`Estimated arrival is ${formatEtaText(eta)}.`);
+  }
+
+  if (params.facts.includes('DELAY_REASON') && status !== 'DELIVERED' && status !== 'CANCELLED') {
+    parts.push(`Delay status: ${delayReason}.`);
+  }
+
+  if (params.facts.includes('PAYMENT_STATUS')) {
+    parts.push(`Payment status: ${params.paymentStatus}.`);
+  }
+
+  if (params.facts.includes('RIDER_ASSIGNED') && status !== 'DELIVERED' && status !== 'CANCELLED') {
+    parts.push(params.riderId ? 'A rider is assigned.' : 'No rider is assigned yet.');
+  }
+
+  if (params.facts.includes('EVENT_HISTORY') && params.eventCount !== undefined) {
+    parts.push(`Recorded order events: ${params.eventCount}.`);
+  }
+
+  return parts.join(' ');
+}
+
 export function buildTemplatedAnswer(
   status: string,
   eta: number | null,
-  delayReason: DelayReason
+  delayReason: DelayReason,
+  paymentStatus = delayReason === 'PAYMENT_PENDING' ? 'PENDING' : 'SUCCEEDED',
+  riderId: string | null = null
 ): string {
-  const etaText =
-    eta === null
-      ? 'unavailable'
-      : eta === 0
-      ? '0 minutes'
-      : `approximately ${Math.max(1, Math.round(eta / 60))} minute(s) (${eta}s)`;
-
-  switch (delayReason) {
-    case 'PAYMENT_PENDING':
-      return `Your order is currently in status ${status} and awaiting payment confirmation. Once payment succeeds, the restaurant can accept it.`;
-    case 'RESTAURANT_SLOW':
-      return `Your order is currently in status ${status}. Preparation is taking longer than expected (${delayReason}). Estimated arrival is ${etaText}.`;
-    case 'NO_RIDER_AVAILABLE':
-      return `Your order is ${status} at the restaurant, and we are actively searching for an available nearby rider (${delayReason}). Estimated arrival is ${etaText}.`;
-    case 'RIDER_EN_ROUTE':
-      return `Your order is ${status} and your rider is on the way (${delayReason}). Current ETA is ${etaText}.`;
-    case 'ON_TIME':
-    default:
-      if (status === 'DELIVERED') {
-        return `Your order has been DELIVERED (${delayReason}).`;
-      }
-      if (status === 'CANCELLED') {
-        return `Your order has been CANCELLED.`;
-      }
-      return `Your order is currently ${status} and progressing on schedule (${delayReason}). Current ETA is ${etaText}.`;
-  }
+  const explanationCode = getDefaultExplanation({
+    status,
+    paymentStatus,
+    riderId,
+    delayReason,
+  });
+  return renderTemplatedSupportAnswer({
+    explanationCode,
+    facts: ['STATUS', 'ETA'],
+    status,
+    paymentStatus,
+    riderId,
+    eta,
+    delayReason,
+  });
 }
 
-const STATUS_PHRASES: Record<string, string[]> = {
-  PLACED: ['PLACED'],
-  ACCEPTED: ['ACCEPTED'],
-  READY: ['READY'],
-  PICKED_UP: ['PICKED UP'],
-  DELIVERED: ['DELIVERED'],
-  CANCELLED: ['CANCELLED', 'CANCELED'],
-};
+export function parseAndValidateSupportChoice(
+  rawContent: string,
+  groundTruth: {
+    status: string;
+    paymentStatus: string;
+    riderId: string | null;
+    delayReason: DelayReason;
+  }
+): SupportChoice | null {
+  const trimmed = rawContent.trim();
+  if (!trimmed) return null;
 
-const NEGATED_OR_FUTURE_PREFIX =
-  /\b(?:NOT|NOT YET|TO BE|WILL BE|CANNOT BE|BEFORE|UNTIL|YET TO BE|WAIT(?:ING)? TO BE|READY TO BE)\s*$/;
+  // Strip optional markdown code fences around JSON
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  const candidateJson = fenceMatch ? fenceMatch[1].trim() : trimmed;
 
-const CLAIM_CONTEXT_PREFIX =
-  /(?:\b(?:IS|WAS|ARE|WERE|BEEN|BECAME|REMAINS|STATUS|ORDER|FOOD|DELIVERY|IT|CURRENTLY|ALREADY|NOW|STILL|JUST|MARKED)\b[^.!?\n]*$|[:=]\s*$)/;
-
-export function answerContradictsOrder(
-  answer: string,
-  actualStatus: string,
-  actualDelayReason: DelayReason
-): boolean {
-  const rawUpper = answer.toUpperCase();
-  const norm = rawUpper.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
-  if (!norm) return true;
-
-  for (const [status, phrases] of Object.entries(STATUS_PHRASES)) {
-    if (status === actualStatus) continue;
-
-    // Reject explicit enum token of a different status
-    if (new RegExp(`\\b${status}\\b`).test(rawUpper)) {
-      return true;
-    }
-
-    for (const phrase of phrases) {
-      const re = new RegExp(`\\b${phrase}\\b`, 'g');
-      let match: RegExpExecArray | null;
-      while ((match = re.exec(norm)) !== null) {
-        const before = norm.slice(Math.max(0, match.index - 45), match.index);
-        if (NEGATED_OR_FUTURE_PREFIX.test(before)) {
-          continue;
-        }
-        if (CLAIM_CONTEXT_PREFIX.test(before) || match.index === 0) {
-          return true;
-        }
-      }
-    }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(candidateJson);
+  } catch {
+    return null;
   }
 
-  // Fall back to template when unsure (e.g. actual status is not confirmed in answer)
-  const expectedPhrases = STATUS_PHRASES[actualStatus] ?? [actualStatus];
-  if (!expectedPhrases.some((p) => new RegExp(`\\b${p}\\b`).test(norm))) {
-    return true;
+  const res = SupportChoiceSchema.safeParse(parsed);
+  if (!res.success) return null;
+
+  const allowed = getAllowedExplanations(groundTruth);
+  if (!allowed.includes(res.data.explanation_code)) {
+    return null;
   }
 
-  const reasons: DelayReason[] = [
-    'PAYMENT_PENDING',
-    'RESTAURANT_SLOW',
-    'NO_RIDER_AVAILABLE',
-    'RIDER_EN_ROUTE',
-    'ON_TIME',
-  ];
-  for (const r of reasons) {
-    if (r !== actualDelayReason && rawUpper.includes(r)) {
-      return true;
-    }
-  }
-
-  return false;
+  return res.data;
 }
 
 interface LlmToolCall {
@@ -294,14 +432,29 @@ interface LlmMessage {
   tool_call_id?: string;
 }
 
+export interface SupportTraceMeta {
+  source: 'llm' | 'fallback';
+  explanation_code: ExplanationCode;
+  tool_calls: Array<{ name: string; arguments: unknown }>;
+}
+
 async function callLlmSupport(params: {
   orderId: string;
   question: string;
   callerId: string;
   callerRole: UserRole;
-  groundTruth: { status: string; eta: number | null; delayReason: DelayReason };
-}): Promise<string | null> {
-  if (!config.LLM_API_KEY) return null;
+  groundTruth: {
+    status: string;
+    paymentStatus: string;
+    riderId: string | null;
+    eta: number | null;
+    delayReason: DelayReason;
+  };
+}): Promise<{ choice: SupportChoice | null; toolCalls: Array<{ name: string; arguments: unknown }> }> {
+  const recordedToolCalls: Array<{ name: string; arguments: unknown }> = [];
+  if (!config.LLM_API_KEY) {
+    return { choice: null, toolCalls: recordedToolCalls };
+  }
 
   const tools = [
     {
@@ -338,8 +491,14 @@ async function callLlmSupport(params: {
   const messages: LlmMessage[] = [
     {
       role: 'system',
-      content:
-        'You are Tomato Live customer support. Always call get_order_status first before answering. Only state facts present in tool results. Never invent statuses, ETAs, or delay reasons.',
+      content: [
+        'You are Tomato Live customer support.',
+        'Always call get_order_status first (and optionally get_order_events) before answering.',
+        'After tool calls, DO NOT write free-form prose.',
+        `Respond ONLY with valid JSON: {"explanation_code":"<CODE>","facts":["<FACT>",...]}.`,
+        `Approved explanation_code values: ${APPROVED_EXPLANATIONS.join(', ')}.`,
+        `Approved facts values: ${APPROVED_FACTS.join(', ')}.`,
+      ].join(' '),
     },
     {
       role: 'user',
@@ -367,22 +526,24 @@ async function callLlmSupport(params: {
             model: config.LLM_MODEL,
             messages,
             tools,
-            tool_choice: round === 0 ? 'auto' : 'auto',
-            temperature: 0.2,
+            tool_choice: 'auto',
+            temperature: 0,
           }),
           signal: controller.signal,
         }
       );
-      if (!resp.ok) return null;
+      if (!resp.ok) {
+        return { choice: null, toolCalls: recordedToolCalls };
+      }
       data = (await resp.json()) as { choices?: Array<{ message?: LlmMessage }> };
     } catch {
-      return null;
+      return { choice: null, toolCalls: recordedToolCalls };
     } finally {
       clearTimeout(timer);
     }
 
     const msg = data.choices?.[0]?.message;
-    if (!msg) return null;
+    if (!msg) return { choice: null, toolCalls: recordedToolCalls };
 
     if (msg.tool_calls && msg.tool_calls.length > 0) {
       messages.push({
@@ -393,10 +554,16 @@ async function callLlmSupport(params: {
 
       for (const tc of msg.tool_calls) {
         let toolOutput: unknown;
+        let parsedArgs: unknown = {};
         try {
-          const args = JSON.parse(tc.function.arguments || '{}') as {
-            order_id?: string;
-          };
+          parsedArgs = JSON.parse(tc.function.arguments || '{}');
+        } catch {
+          parsedArgs = {};
+        }
+        recordedToolCalls.push({ name: tc.function.name, arguments: parsedArgs });
+
+        try {
+          const args = parsedArgs as { order_id?: string };
           const targetId = args.order_id || params.orderId;
           if (targetId !== params.orderId) {
             toolOutput = { error: 'Access restricted to the requested order_id' };
@@ -410,6 +577,7 @@ async function callLlmSupport(params: {
               order_id: loaded.order.id,
               status: loaded.order.status,
               payment_status: loaded.order.payment_status,
+              rider_assigned: loaded.order.rider_id !== null,
               eta_seconds: loaded.eta,
               delay_reason: loaded.delayReason,
               placed_at: loaded.order.placed_at.toISOString(),
@@ -443,21 +611,93 @@ async function callLlmSupport(params: {
     }
 
     if (msg.content && msg.content.trim().length > 0) {
-      if (
-        answerContradictsOrder(
-          msg.content,
-          params.groundTruth.status,
-          params.groundTruth.delayReason
-        )
-      ) {
-        return null;
-      }
-      return msg.content.trim();
+      const choice = parseAndValidateSupportChoice(msg.content, {
+        status: params.groundTruth.status,
+        paymentStatus: params.groundTruth.paymentStatus,
+        riderId: params.groundTruth.riderId,
+        delayReason: params.groundTruth.delayReason,
+      });
+      return { choice, toolCalls: recordedToolCalls };
     }
-    return null;
+    return { choice: null, toolCalls: recordedToolCalls };
   }
 
-  return null;
+  return { choice: null, toolCalls: recordedToolCalls };
+}
+
+export async function askSupportWithMeta(params: {
+  orderId: string;
+  question: string;
+  callerId: string;
+  callerRole: UserRole;
+}): Promise<{
+  answer: string;
+  status: string;
+  eta: number | null;
+  delay_reason: DelayReason;
+  meta: SupportTraceMeta;
+}> {
+  const { order, eta, delayReason } = await loadOwnedOrder(
+    params.orderId,
+    params.callerId,
+    params.callerRole
+  );
+
+  const { choice, toolCalls } = await callLlmSupport({
+    orderId: order.id,
+    question: params.question,
+    callerId: params.callerId,
+    callerRole: params.callerRole,
+    groundTruth: {
+      status: order.status,
+      paymentStatus: order.payment_status,
+      riderId: order.rider_id,
+      eta,
+      delayReason,
+    },
+  });
+
+  let eventCount: number | undefined;
+  if (choice?.facts.includes('EVENT_HISTORY')) {
+    const cntRes = await pool.query<{ cnt: number }>(
+      `SELECT count(*)::int AS cnt FROM order_events WHERE order_id = $1`,
+      [order.id]
+    );
+    eventCount = cntRes.rows[0]?.cnt ?? 0;
+  }
+
+  const defaultExplanation = getDefaultExplanation({
+    status: order.status,
+    paymentStatus: order.payment_status,
+    riderId: order.rider_id,
+    delayReason,
+  });
+
+  const explanationCode = choice ? choice.explanation_code : defaultExplanation;
+  const facts: SupportFact[] = choice ? choice.facts : ['STATUS', 'ETA'];
+
+  const answer = renderTemplatedSupportAnswer({
+    explanationCode,
+    facts,
+    status: order.status,
+    paymentStatus: order.payment_status,
+    riderId: order.rider_id,
+    eta,
+    delayReason,
+    eventCount,
+  });
+
+  return {
+    answer,
+    status: order.status,
+    eta,
+    delay_reason: delayReason,
+    meta: {
+      source: choice ? 'llm' : 'fallback',
+      explanation_code: explanationCode,
+      tool_calls: toolCalls,
+    },
+  };
 }
 
 export async function askSupport(params: {
@@ -466,32 +706,8 @@ export async function askSupport(params: {
   callerId: string;
   callerRole: UserRole;
 }) {
-  const { order, eta, delayReason } = await loadOwnedOrder(
-    params.orderId,
-    params.callerId,
-    params.callerRole
-  );
-
-  const llmAnswer = await callLlmSupport({
-    orderId: order.id,
-    question: params.question,
-    callerId: params.callerId,
-    callerRole: params.callerRole,
-    groundTruth: {
-      status: order.status,
-      eta,
-      delayReason,
-    },
-  });
-
-  const answer = llmAnswer ?? buildTemplatedAnswer(order.status, eta, delayReason);
-
-  return {
-    answer,
-    status: order.status,
-    eta,
-    delay_reason: delayReason,
-  };
+  const { meta: _meta, ...response } = await askSupportWithMeta(params);
+  return response;
 }
 
 export async function listDelayedOrders(filterReason?: DelayReason) {

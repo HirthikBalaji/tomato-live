@@ -31,8 +31,10 @@ npm run dev
 
 ### Run Tests & Simulator
 ```bash
-npm test          # Vitest integration suite against real Postgres & Redis
-npm run simulate  # 100 moving riders (5s pings) & 300 orders in 2 minutes via public API
+npm test                                    # Vitest integration suite against real Postgres & Redis
+npm run simulate                            # 100 moving riders (5s pings) & 300 orders in 2 minutes via public API
+npx tsx scripts/smoke.ts http://localhost:3000   # End-to-end smoke test (order lifecycle, SSE, forged/replayed webhooks)
+LLM_API_KEY=nvapi-... npx tsx scripts/live-llm-check.ts  # Live NVIDIA NIM tool-calling support verification
 ```
 
 ---

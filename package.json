@@ -10,7 +10,9 @@
     "migrate": "tsx src/db/migrate.ts",
     "test": "vitest run",
     "test:watch": "vitest",
-    "simulate": "tsx src/scripts/simulate.ts"
+    "simulate": "tsx src/scripts/simulate.ts",
+    "smoke": "tsx scripts/smoke.ts",
+    "live-llm-check": "tsx scripts/live-llm-check.ts"
   },
   "dependencies": {
     "@fastify/rate-limit": "^10.2.2",

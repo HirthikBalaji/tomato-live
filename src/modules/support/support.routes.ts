@@ -1,7 +1,7 @@
 import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { authenticate, requireRole } from '../auth/auth.service';
-import { askSupport, listDelayedOrders } from './support.service';
+import { askSupportWithMeta, listDelayedOrders } from './support.service';
 
 const askBodySchema = z.object({
   order_id: z.string().uuid(),
@@ -30,14 +30,17 @@ export async function supportRoutes(app: FastifyInstance) {
         summary: 'Ask AI support about an order (DB-grounded status, ETA, delay_reason)',
       },
     },
-    async (req) => {
+    async (req, reply) => {
       const body = askBodySchema.parse(req.body);
-      return askSupport({
+      const { meta, ...payload } = await askSupportWithMeta({
         orderId: body.order_id,
         question: body.question,
         callerId: req.authUser!.sub,
         callerRole: req.authUser!.role,
       });
+      reply.header('X-Support-Source', meta.source);
+      reply.header('X-Support-Tools', JSON.stringify(meta.tool_calls));
+      return payload;
     }
   );
 
