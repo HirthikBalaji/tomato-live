@@ -265,6 +265,20 @@
         <div class="feed" id="feed"></div>
       </div>
 
+      <div class="section">
+        <h3 style="display:flex;justify-content:space-between;align-items:center;">
+          <span>Delayed Order Triage</span>
+          <select id="delay-filter" style="background:#0f172a;color:#f1f5f9;border:1px solid var(--border);border-radius:4px;font-size:11px;padding:2px 4px;">
+            <option value="">ALL</option>
+            <option value="NO_RIDER_AVAILABLE">NO_RIDER_AVAILABLE</option>
+            <option value="RESTAURANT_SLOW">RESTAURANT_SLOW</option>
+            <option value="PAYMENT_PENDING">PAYMENT_PENDING</option>
+            <option value="RIDER_EN_ROUTE">RIDER_EN_ROUTE</option>
+          </select>
+        </h3>
+        <div class="feed" id="delayed-box" style="max-height:140px;"></div>
+      </div>
+
       <div class="section" style="flex:1">
         <h3>Dispatch Trace <span id="trace-order-label" style="color:#f1f5f9"></span></h3>
         <div class="trace-box" id="trace-box">
@@ -582,6 +596,74 @@
       }
     }
 
+    async function refreshDelayedOrders() {
+      if (!token) return;
+      const reason = document.getElementById('delay-filter').value;
+      const qs = reason ? `?reason=${encodeURIComponent(reason)}` : '';
+      const box = document.getElementById('delayed-box');
+      try {
+        const res = await fetch(`/api/admin/delayed-orders${qs}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        const items = data.orders || [];
+        box.replaceChildren();
+        if (items.length === 0) {
+          const empty = document.createElement('div');
+          empty.style.color = 'var(--muted)';
+          empty.style.fontSize = '11px';
+          empty.textContent = 'No delayed orders right now.';
+          box.appendChild(empty);
+          return;
+        }
+        for (const item of items.slice(0, 20)) {
+          const row = document.createElement('div');
+          row.className = 'feed-item';
+          row.style.cursor = 'pointer';
+          row.style.display = 'flex';
+          row.style.justifyContent = 'space-between';
+          row.style.alignItems = 'center';
+          row.style.gap = '6px';
+
+          const left = document.createElement('div');
+          const code = document.createElement('code');
+          code.textContent = shortId(item.id);
+          left.appendChild(code);
+          left.appendChild(document.createTextNode(` ${item.status} · ${item.delay_reason}`));
+          left.addEventListener('click', () => {
+            const ord = ordersState.get(item.id);
+            if (ord && ord.delivery_lat && ord.delivery_lng) {
+              map.panTo([ord.delivery_lat, ord.delivery_lng]);
+            }
+            loadDispatchTrace(item.id);
+          });
+          row.appendChild(left);
+
+          if (item.status === 'READY' && item.delay_reason === 'NO_RIDER_AVAILABLE') {
+            const btn = document.createElement('button');
+            btn.className = 'secondary';
+            btn.style.padding = '2px 7px';
+            btn.style.fontSize = '10px';
+            btn.textContent = 'Re-dispatch';
+            btn.addEventListener('click', async (ev) => {
+              ev.stopPropagation();
+              btn.disabled = true;
+              await fetch(`/api/admin/orders/${encodeURIComponent(item.id)}/redispatch`, {
+                method: 'POST',
+                headers: { Authorization: `Bearer ${token}` },
+              });
+              loadDispatchTrace(item.id);
+            });
+            row.appendChild(btn);
+          }
+          box.appendChild(row);
+        }
+      } catch {}
+    }
+
+    document.getElementById('delay-filter').addEventListener('change', refreshDelayedOrders);
+
     async function refreshDemoStatus() {
       if (!token) return;
       const res = await fetch('/api/admin/demo/status', {
@@ -609,6 +691,7 @@
         (snap.feed || []).forEach((ev) => prependFeedItem(ev, true));
         renderMetrics(snap.metrics);
         refreshDemoStatus();
+        refreshDelayedOrders();
       });
 
       sse.addEventListener('restaurant_added', (e) => {
@@ -643,6 +726,7 @@
         const msg = JSON.parse(e.data);
         renderMetrics(msg.metrics);
         refreshDemoStatus();
+        refreshDelayedOrders();
       });
 
       sse.addEventListener('demo_status', (e) => {

@@ -3,6 +3,9 @@ import path from 'node:path';
 import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { authenticate, authenticateSse, requireRole } from '../auth/auth.service';
+import { AppError } from '../../errors';
+import { pool } from '../../db/pool';
+import { enqueueOrderDispatch } from '../dispatch/dispatch.queue';
 import { getDemoStatus, startDemoRun, stopDemoRun } from './demo.service';
 import {
   getAdminMetrics,
@@ -90,6 +93,37 @@ export async function opsRoutes(app: FastifyInstance) {
     async (req) => {
       const { id } = orderTraceParamsSchema.parse(req.params);
       return getOrderDispatchTrace(id);
+    }
+  );
+
+  app.post(
+    '/api/admin/orders/:id/redispatch',
+    {
+      preHandler: [authenticate, requireRole('admin')],
+      schema: {
+        tags: ['ops', 'admin'],
+        summary: 'Manually trigger dispatch enqueue for an unassigned READY order',
+      },
+    },
+    async (req) => {
+      const { id } = orderTraceParamsSchema.parse(req.params);
+      const res = await pool.query<{ id: string; status: string; rider_id: string | null }>(
+        `SELECT id, status, rider_id FROM orders WHERE id = $1`,
+        [id]
+      );
+      const order = res.rows[0];
+      if (!order) {
+        throw new AppError(404, 'ORDER_NOT_FOUND', 'Order not found');
+      }
+      if (order.status !== 'READY' || order.rider_id !== null) {
+        throw new AppError(
+          409,
+          'ILLEGAL_TRANSITION',
+          'Only unassigned READY orders can be re-dispatched'
+        );
+      }
+      await enqueueOrderDispatch(id);
+      return { ok: true, order_id: id };
     }
   );
 
