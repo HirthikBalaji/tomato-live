@@ -79,6 +79,7 @@ async function main() {
   console.log(`Created order ${order.id} (status=${order.status})\n`);
 
   for (const question of ['where is my order?', 'why is it late?']) {
+    const t0 = Date.now();
     const askRes = await fetch(`${baseUrl}/api/support/ask`, {
       method: 'POST',
       headers: {
@@ -87,8 +88,12 @@ async function main() {
       },
       body: JSON.stringify({ order_id: order.id, question }),
     });
+    const totalHttpMs = Date.now() - t0;
     const source = askRes.headers.get('x-support-source') ?? 'unknown';
     const toolsRaw = askRes.headers.get('x-support-tools') ?? '[]';
+    const llmLatencyMs = askRes.headers.get('x-support-latency-ms') ?? 'n/a';
+    const roundLatencies =
+      askRes.headers.get('x-support-round-latencies-ms') ?? '[]';
     const body = (await askRes.json()) as {
       answer: string;
       status: string;
@@ -98,6 +103,9 @@ async function main() {
 
     console.log(`Question:   ${question}`);
     console.log(`Producer:   ${source === 'llm' ? 'model' : 'fallback'}`);
+    console.log(
+      `Latency:    total=${totalHttpMs}ms | llm=${llmLatencyMs}ms | rounds=${roundLatencies}`
+    );
     console.log(`Tool calls: ${toolsRaw}`);
     console.log(`Status/ETA: ${body.status} | eta=${body.eta} | delay_reason=${body.delay_reason}`);
     console.log(`Answer:     ${body.answer}\n`);

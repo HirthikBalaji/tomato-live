@@ -22,12 +22,12 @@ const envSchema = z.object({
   LLM_MODEL: z
     .string()
     .optional()
-    .default('qwen/qwen4-35b-a3b'),
+    .default('nvidia/nemotron-3.5-super-vl-120b-a12b'),
   LLM_BASE_URL: z
     .string()
     .optional()
     .default('https://integrate.api.nvidia.com/v1'),
-  LLM_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
+  LLM_TIMEOUT_MS: z.coerce.number().int().positive().default(8000),
   ADMIN_EMAIL: z.string().email().optional().or(z.literal('')).default(''),
   ADMIN_PASSWORD: z.string().optional().default(''),
   DISPATCH_RADIUS_METERS: z.coerce.number().positive().default(5000),

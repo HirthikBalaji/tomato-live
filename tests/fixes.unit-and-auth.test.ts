@@ -1,3 +1,4 @@
+import http from 'node:http';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FastifyInstance } from 'fastify';
 import { buildApp } from '../src/app';
@@ -219,4 +220,143 @@ describe('Fixes: Contradiction guard & Admin seeding', () => {
       config.ADMIN_PASSWORD = prevPassword;
     }
   });
+
+  it('enforces one total 8s deadline across all LLM rounds against an unresponsive endpoint and returns template answer', async () => {
+    const actorsRes = await fetch(`${baseUrl}/api/eval/actors`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        riders: 0,
+        restaurants: 1,
+        customers: 1,
+        near: { lat: 12.9716, lng: 77.5946 },
+      }),
+    });
+    const actors = (await actorsRes.json()) as {
+      restaurants: Array<{ id: string; token: string }>;
+      customers: Array<{ id: string; token: string }>;
+    };
+    const r1 = actors.restaurants[0];
+    const c1 = actors.customers[0];
+
+    const oRes = await fetch(`${baseUrl}/api/orders`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${c1.token}`,
+        'Idempotency-Key': 'hang-llm-1',
+      },
+      body: JSON.stringify({
+        restaurant_id: r1.id,
+        items: [{ name: 'Idli', quantity: 1, unit_price: 150 }],
+        delivery_location: { lat: 12.975, lng: 77.598 },
+      }),
+    });
+    const order = (await oRes.json()) as { id: string };
+
+    // 1. Endpoint that never responds at all
+    const openSockets: Array<{ destroy: () => void }> = [];
+    const hangServer = http.createServer((_req, _res) => {
+      // Intentionally never respond
+    });
+    hangServer.on('connection', (sock) => openSockets.push(sock));
+    await new Promise<void>((resolve) => hangServer.listen(0, '127.0.0.1', resolve));
+    const hangPort = (hangServer.address() as { port: number }).port;
+
+    const prevUrl = config.LLM_BASE_URL;
+    const prevKey = config.LLM_API_KEY;
+    const prevTimeout = config.LLM_TIMEOUT_MS;
+    config.LLM_BASE_URL = `http://127.0.0.1:${hangPort}`;
+    config.LLM_API_KEY = 'test-hang-key';
+    config.LLM_TIMEOUT_MS = 8000;
+
+    try {
+      const t0 = Date.now();
+      const ask1 = await fetch(`${baseUrl}/api/support/ask`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${c1.token}`,
+        },
+        body: JSON.stringify({ order_id: order.id, question: 'where is my order?' }),
+      });
+      const elapsed1 = Date.now() - t0;
+      expect(ask1.status).toBe(200);
+      expect(ask1.headers.get('x-support-source')).toBe('fallback');
+      expect(elapsed1).toBeGreaterThanOrEqual(7800);
+      expect(elapsed1).toBeLessThan(9500);
+      const body1 = (await ask1.json()) as { answer: string; status: string };
+      expect(body1.status).toBe('PLACED');
+      expect(body1.answer).toContain('PLACED');
+    } finally {
+      for (const s of openSockets) s.destroy();
+      await new Promise<void>((resolve) => hangServer.close(() => resolve()));
+    }
+
+    // 2. Endpoint where Round 1 takes 4.5s and returns a tool call, Round 2 never responds -> total still capped at ~8s
+    let roundCount = 0;
+    const multiSockets: Array<{ destroy: () => void }> = [];
+    const multiServer = http.createServer((_req, res) => {
+      roundCount++;
+      if (roundCount === 1) {
+        setTimeout(() => {
+          if (res.writableEnded) return;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    role: 'assistant',
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: 'tc_slow_1',
+                        type: 'function',
+                        function: {
+                          name: 'get_order_status',
+                          arguments: JSON.stringify({ order_id: order.id }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            })
+          );
+        }, 4500);
+      }
+      // Round 2 intentionally never responds
+    });
+    multiServer.on('connection', (sock) => multiSockets.push(sock));
+    await new Promise<void>((resolve) => multiServer.listen(0, '127.0.0.1', resolve));
+    const multiPort = (multiServer.address() as { port: number }).port;
+    config.LLM_BASE_URL = `http://127.0.0.1:${multiPort}`;
+
+    try {
+      const t1 = Date.now();
+      const ask2 = await fetch(`${baseUrl}/api/support/ask`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${c1.token}`,
+        },
+        body: JSON.stringify({ order_id: order.id, question: 'why is it late?' }),
+      });
+      const elapsed2 = Date.now() - t1;
+      expect(ask2.status).toBe(200);
+      expect(ask2.headers.get('x-support-source')).toBe('fallback');
+      expect(elapsed2).toBeGreaterThanOrEqual(7800);
+      expect(elapsed2).toBeLessThan(9500);
+      const body2 = (await ask2.json()) as { answer: string; status: string };
+      expect(body2.status).toBe('PLACED');
+      expect(body2.answer).toContain('PLACED');
+    } finally {
+      for (const s of multiSockets) s.destroy();
+      await new Promise<void>((resolve) => multiServer.close(() => resolve()));
+      config.LLM_BASE_URL = prevUrl;
+      config.LLM_API_KEY = prevKey;
+      config.LLM_TIMEOUT_MS = prevTimeout;
+    }
+  }, 25000);
 });

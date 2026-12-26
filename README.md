@@ -52,7 +52,7 @@ LLM_API_KEY=nvapi-... npx tsx scripts/live-llm-check.ts  # Live NVIDIA NIM tool-
 | `PAYMENT_WEBHOOK_SECRET` | `whsec_aiopen_r2_test` | HMAC-SHA256 secret for `X-Signature` verification |
 | `ENABLE_EVAL_HOOKS` | `false` | Enables `POST /api/eval/actors` when `"true"` |
 | `LLM_API_KEY` | `""` | NVIDIA NIM / OpenAI-compatible API key for `POST /api/support/ask` (also reads `NVIDIA_API_KEY`; falls back to template if unset) |
-| `LLM_MODEL` | `qwen/qwen4-35b-a3b` | Chat completions model for support tool calling |
+| `LLM_MODEL` | `nvidia/nemotron-3.5-super-vl-120b-a12b` | Chat completions model for support tool calling |
 | `LLM_BASE_URL` | `https://integrate.api.nvidia.com/v1` | Base URL for NVIDIA NIM / OpenAI-compatible LLM API |
 | `ADMIN_EMAIL` | `""` | If set with `ADMIN_PASSWORD`, seeds/updates an `admin` user at startup |
 | `ADMIN_PASSWORD` | `""` | Password for the seeded `admin` user (log in via `POST /api/auth/login`) |

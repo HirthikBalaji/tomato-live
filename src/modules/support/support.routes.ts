@@ -40,6 +40,11 @@ export async function supportRoutes(app: FastifyInstance) {
       });
       reply.header('X-Support-Source', meta.source);
       reply.header('X-Support-Tools', JSON.stringify(meta.tool_calls));
+      reply.header('X-Support-Latency-Ms', String(meta.latency_ms));
+      reply.header(
+        'X-Support-Round-Latencies-Ms',
+        JSON.stringify(meta.round_latencies_ms)
+      );
       return payload;
     }
   );

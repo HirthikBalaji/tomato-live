@@ -436,6 +436,8 @@ export interface SupportTraceMeta {
   source: 'llm' | 'fallback';
   explanation_code: ExplanationCode;
   tool_calls: Array<{ name: string; arguments: unknown }>;
+  latency_ms: number;
+  round_latencies_ms: number[];
 }
 
 async function callLlmSupport(params: {
@@ -450,10 +452,22 @@ async function callLlmSupport(params: {
     eta: number | null;
     delayReason: DelayReason;
   };
-}): Promise<{ choice: SupportChoice | null; toolCalls: Array<{ name: string; arguments: unknown }> }> {
+}): Promise<{
+  choice: SupportChoice | null;
+  toolCalls: Array<{ name: string; arguments: unknown }>;
+  latencyMs: number;
+  roundLatenciesMs: number[];
+}> {
+  const startMs = Date.now();
   const recordedToolCalls: Array<{ name: string; arguments: unknown }> = [];
+  const roundLatenciesMs: number[] = [];
   if (!config.LLM_API_KEY) {
-    return { choice: null, toolCalls: recordedToolCalls };
+    return {
+      choice: null,
+      toolCalls: recordedToolCalls,
+      latencyMs: Date.now() - startMs,
+      roundLatenciesMs,
+    };
   }
 
   const tools = [
@@ -507,123 +521,177 @@ async function callLlmSupport(params: {
     },
   ];
 
-  for (let round = 0; round < 3; round++) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), config.LLM_TIMEOUT_MS);
-    let data: {
-      choices?: Array<{ message?: LlmMessage }>;
-    };
+  // Single total deadline across ALL LLM rounds (default 8000ms)
+  const controller = new AbortController();
+  const overallTimer = setTimeout(() => controller.abort(), config.LLM_TIMEOUT_MS);
 
-    try {
-      const resp = await fetch(
-        `${config.LLM_BASE_URL.replace(/\/$/, '')}/chat/completions`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${config.LLM_API_KEY}`,
-          },
-          body: JSON.stringify({
-            model: config.LLM_MODEL,
-            messages,
-            tools,
-            tool_choice: 'auto',
-            temperature: 0,
-          }),
-          signal: controller.signal,
-        }
-      );
-      if (!resp.ok) {
-        return { choice: null, toolCalls: recordedToolCalls };
+  try {
+    for (let round = 0; round < 3; round++) {
+      if (controller.signal.aborted) {
+        return {
+          choice: null,
+          toolCalls: recordedToolCalls,
+          latencyMs: Date.now() - startMs,
+          roundLatenciesMs,
+        };
       }
-      data = (await resp.json()) as { choices?: Array<{ message?: LlmMessage }> };
-    } catch {
-      return { choice: null, toolCalls: recordedToolCalls };
-    } finally {
-      clearTimeout(timer);
-    }
 
-    const msg = data.choices?.[0]?.message;
-    if (!msg) return { choice: null, toolCalls: recordedToolCalls };
+      const roundStart = Date.now();
+      let data: {
+        choices?: Array<{ message?: LlmMessage }>;
+      };
 
-    if (msg.tool_calls && msg.tool_calls.length > 0) {
-      messages.push({
-        role: 'assistant',
-        content: msg.content ?? null,
-        tool_calls: msg.tool_calls,
-      });
-
-      for (const tc of msg.tool_calls) {
-        let toolOutput: unknown;
-        let parsedArgs: unknown = {};
-        try {
-          parsedArgs = JSON.parse(tc.function.arguments || '{}');
-        } catch {
-          parsedArgs = {};
+      try {
+        const bodyPayload: Record<string, unknown> = {
+          model: config.LLM_MODEL,
+          messages,
+          tools,
+          tool_choice: 'auto',
+          temperature: 0,
+          max_tokens: 256,
+        };
+        if (config.LLM_BASE_URL.includes('nvidia.com')) {
+          bodyPayload.chat_template_kwargs = { enable_thinking: false };
         }
-        recordedToolCalls.push({ name: tc.function.name, arguments: parsedArgs });
 
-        try {
-          const args = parsedArgs as { order_id?: string };
-          const targetId = args.order_id || params.orderId;
-          if (targetId !== params.orderId) {
-            toolOutput = { error: 'Access restricted to the requested order_id' };
-          } else if (tc.function.name === 'get_order_status') {
-            const loaded = await loadOwnedOrder(
-              targetId,
-              params.callerId,
-              params.callerRole
-            );
-            toolOutput = {
-              order_id: loaded.order.id,
-              status: loaded.order.status,
-              payment_status: loaded.order.payment_status,
-              rider_assigned: loaded.order.rider_id !== null,
-              eta_seconds: loaded.eta,
-              delay_reason: loaded.delayReason,
-              placed_at: loaded.order.placed_at.toISOString(),
-              accepted_at: loaded.order.accepted_at?.toISOString() ?? null,
-              ready_at: loaded.order.ready_at?.toISOString() ?? null,
-              picked_up_at: loaded.order.picked_up_at?.toISOString() ?? null,
-            };
-          } else if (tc.function.name === 'get_order_events') {
-            toolOutput = await loadOwnedOrderEvents(
-              targetId,
-              params.callerId,
-              params.callerRole
-            );
-          } else {
-            toolOutput = { error: 'Unknown tool' };
+        const resp = await fetch(
+          `${config.LLM_BASE_URL.replace(/\/$/, '')}/chat/completions`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${config.LLM_API_KEY}`,
+            },
+            body: JSON.stringify(bodyPayload),
+            signal: controller.signal,
           }
-        } catch (err) {
-          toolOutput = {
-            error: err instanceof Error ? err.message : 'Tool execution failed',
+        );
+        roundLatenciesMs.push(Date.now() - roundStart);
+        if (!resp.ok) {
+          return {
+            choice: null,
+            toolCalls: recordedToolCalls,
+            latencyMs: Date.now() - startMs,
+            roundLatenciesMs,
           };
         }
-
-        messages.push({
-          role: 'tool',
-          name: tc.function.name,
-          tool_call_id: tc.id,
-          content: JSON.stringify(toolOutput),
-        });
+        data = (await resp.json()) as { choices?: Array<{ message?: LlmMessage }> };
+      } catch {
+        roundLatenciesMs.push(Date.now() - roundStart);
+        return {
+          choice: null,
+          toolCalls: recordedToolCalls,
+          latencyMs: Date.now() - startMs,
+          roundLatenciesMs,
+        };
       }
-      continue;
+
+      const msg = data.choices?.[0]?.message;
+      if (!msg) {
+        return {
+          choice: null,
+          toolCalls: recordedToolCalls,
+          latencyMs: Date.now() - startMs,
+          roundLatenciesMs,
+        };
+      }
+
+      if (msg.tool_calls && msg.tool_calls.length > 0) {
+        messages.push({
+          role: 'assistant',
+          content: msg.content ?? null,
+          tool_calls: msg.tool_calls,
+        });
+
+        for (const tc of msg.tool_calls) {
+          let toolOutput: unknown;
+          let parsedArgs: unknown = {};
+          try {
+            parsedArgs = JSON.parse(tc.function.arguments || '{}');
+          } catch {
+            parsedArgs = {};
+          }
+          recordedToolCalls.push({ name: tc.function.name, arguments: parsedArgs });
+
+          try {
+            const args = parsedArgs as { order_id?: string };
+            const targetId = args.order_id || params.orderId;
+            if (targetId !== params.orderId) {
+              toolOutput = { error: 'Access restricted to the requested order_id' };
+            } else if (tc.function.name === 'get_order_status') {
+              const loaded = await loadOwnedOrder(
+                targetId,
+                params.callerId,
+                params.callerRole
+              );
+              toolOutput = {
+                order_id: loaded.order.id,
+                status: loaded.order.status,
+                payment_status: loaded.order.payment_status,
+                rider_assigned: loaded.order.rider_id !== null,
+                eta_seconds: loaded.eta,
+                delay_reason: loaded.delayReason,
+                placed_at: loaded.order.placed_at.toISOString(),
+                accepted_at: loaded.order.accepted_at?.toISOString() ?? null,
+                ready_at: loaded.order.ready_at?.toISOString() ?? null,
+                picked_up_at: loaded.order.picked_up_at?.toISOString() ?? null,
+              };
+            } else if (tc.function.name === 'get_order_events') {
+              toolOutput = await loadOwnedOrderEvents(
+                targetId,
+                params.callerId,
+                params.callerRole
+              );
+            } else {
+              toolOutput = { error: 'Unknown tool' };
+            }
+          } catch (err) {
+            toolOutput = {
+              error: err instanceof Error ? err.message : 'Tool execution failed',
+            };
+          }
+
+          messages.push({
+            role: 'tool',
+            name: tc.function.name,
+            tool_call_id: tc.id,
+            content: JSON.stringify(toolOutput),
+          });
+        }
+        continue;
+      }
+
+      if (msg.content && msg.content.trim().length > 0) {
+        const choice = parseAndValidateSupportChoice(msg.content, {
+          status: params.groundTruth.status,
+          paymentStatus: params.groundTruth.paymentStatus,
+          riderId: params.groundTruth.riderId,
+          delayReason: params.groundTruth.delayReason,
+        });
+        return {
+          choice,
+          toolCalls: recordedToolCalls,
+          latencyMs: Date.now() - startMs,
+          roundLatenciesMs,
+        };
+      }
+      return {
+        choice: null,
+        toolCalls: recordedToolCalls,
+        latencyMs: Date.now() - startMs,
+        roundLatenciesMs,
+      };
     }
 
-    if (msg.content && msg.content.trim().length > 0) {
-      const choice = parseAndValidateSupportChoice(msg.content, {
-        status: params.groundTruth.status,
-        paymentStatus: params.groundTruth.paymentStatus,
-        riderId: params.groundTruth.riderId,
-        delayReason: params.groundTruth.delayReason,
-      });
-      return { choice, toolCalls: recordedToolCalls };
-    }
-    return { choice: null, toolCalls: recordedToolCalls };
+    return {
+      choice: null,
+      toolCalls: recordedToolCalls,
+      latencyMs: Date.now() - startMs,
+      roundLatenciesMs,
+    };
+  } finally {
+    clearTimeout(overallTimer);
   }
-
-  return { choice: null, toolCalls: recordedToolCalls };
 }
 
 export async function askSupportWithMeta(params: {
@@ -644,7 +712,7 @@ export async function askSupportWithMeta(params: {
     params.callerRole
   );
 
-  const { choice, toolCalls } = await callLlmSupport({
+  const { choice, toolCalls, latencyMs, roundLatenciesMs } = await callLlmSupport({
     orderId: order.id,
     question: params.question,
     callerId: params.callerId,
@@ -697,6 +765,8 @@ export async function askSupportWithMeta(params: {
       source: choice ? 'llm' : 'fallback',
       explanation_code: explanationCode,
       tool_calls: toolCalls,
+      latency_ms: latencyMs,
+      round_latencies_ms: roundLatenciesMs,
     },
   };
 }
