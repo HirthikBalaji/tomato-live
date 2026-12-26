@@ -8,6 +8,7 @@ import {
   getAdminMetrics,
   getOpsSnapshot,
   getOrderDispatchTrace,
+  getPrometheusMetrics,
   opsStreamBroker,
 } from './ops.service';
 
@@ -33,6 +34,20 @@ export async function opsRoutes(app: FastifyInstance) {
       const htmlPath = path.resolve(process.cwd(), 'public', 'ops.html');
       const html = fs.readFileSync(htmlPath, 'utf8');
       return reply.type('text/html; charset=utf-8').send(html);
+    }
+  );
+
+  app.get(
+    '/metrics',
+    {
+      schema: {
+        tags: ['ops'],
+        summary: 'Prometheus exposition metrics endpoint',
+      },
+    },
+    async (_req, reply) => {
+      const body = await getPrometheusMetrics();
+      return reply.type('text/plain; version=0.0.4; charset=utf-8').send(body);
     }
   );
 

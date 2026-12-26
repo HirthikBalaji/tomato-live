@@ -55,6 +55,7 @@ export async function buildApp(options?: {
     redis,
     allowList: (req) =>
       req.url === '/health' ||
+      req.url === '/metrics' ||
       req.url === '/ops' ||
       req.url.startsWith('/docs'),
     keyGenerator: (req) => {

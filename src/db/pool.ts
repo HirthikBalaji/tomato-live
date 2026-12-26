@@ -39,6 +39,12 @@ function isRetryablePgError(err: unknown): boolean {
   return code === '40001' || code === '40P01';
 }
 
+let txRetryCount = 0;
+
+export function getTxRetryCount(): number {
+  return txRetryCount;
+}
+
 export async function withTxRetry<T>(
   fn: (client: PoolClient) => Promise<T>,
   options: { maxAttempts?: number; isolationLevel?: 'READ COMMITTED' | 'SERIALIZABLE' } = {}
@@ -54,6 +60,7 @@ export async function withTxRetry<T>(
       if (!isRetryablePgError(err) || attempt === maxAttempts) {
         throw err;
       }
+      txRetryCount++;
       const jitterMs = Math.floor(Math.random() * 25 * attempt) + 5;
       await new Promise((r) => setTimeout(r, jitterMs));
     }

@@ -1,9 +1,11 @@
 import Redis from 'ioredis';
 import { config } from '../../config';
-import { pool } from '../../db/pool';
+import { getTxRetryCount, pool } from '../../db/pool';
 import { AppError } from '../../errors';
 import { createPubSubClient, redis } from '../../redis/client';
 import { getDispatchQueue } from '../dispatch/dispatch.queue';
+import { getSupportSourceCounts } from '../support/support.routes';
+import { trackingBroker } from '../tracking/tracking.routes';
 import {
   RIDER_GEO_DEMO_KEY,
   RIDER_GEO_KEY,
@@ -119,6 +121,67 @@ export async function getAdminMetrics() {
     capacity_violations: capRes.rows[0]?.cnt ?? 0,
     timestamp: new Date().toISOString(),
   };
+}
+
+export async function getRedisOpsPerSec(): Promise<number> {
+  try {
+    const info = await redis.info('stats');
+    const match = info.match(/instantaneous_ops_per_sec:(\d+)/);
+    return match ? Number(match[1]) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export async function getPrometheusMetrics(): Promise<string> {
+  const [m, redisOpsPerSec] = await Promise.all([
+    getAdminMetrics(),
+    getRedisOpsPerSec(),
+  ]);
+  const supportCounts = getSupportSourceCounts();
+  const sseConnections = trackingBroker.getActiveSubscriptionCount();
+  const txRetries = getTxRetryCount();
+
+  const lines: string[] = [
+    '# HELP tomato_orders_total Current order count by lifecycle status',
+    '# TYPE tomato_orders_total gauge',
+    ...Object.entries(m.orders_by_status).map(
+      ([status, count]) => `tomato_orders_total{status="${status}"} ${count}`
+    ),
+    '# HELP tomato_riders_online Currently online riders in Redis last-seen set',
+    '# TYPE tomato_riders_online gauge',
+    `tomato_riders_online ${m.online_riders}`,
+    '# HELP tomato_dispatch_queue_depth BullMQ dispatch queue job count by state',
+    '# TYPE tomato_dispatch_queue_depth gauge',
+    `tomato_dispatch_queue_depth{state="waiting"} ${m.queue_depth.waiting}`,
+    `tomato_dispatch_queue_depth{state="active"} ${m.queue_depth.active}`,
+    `tomato_dispatch_queue_depth{state="delayed"} ${m.queue_depth.delayed}`,
+    '# HELP tomato_dispatch_time_to_offer_ms Time from READY to first offer in milliseconds',
+    '# TYPE tomato_dispatch_time_to_offer_ms gauge',
+    `tomato_dispatch_time_to_offer_ms{quantile="0.5"} ${m.time_to_offer.p50_ms}`,
+    `tomato_dispatch_time_to_offer_ms{quantile="0.95"} ${m.time_to_offer.p95_ms}`,
+    '# HELP tomato_double_assignments_total Invariant violation count for duplicate active offers',
+    '# TYPE tomato_double_assignments_total gauge',
+    `tomato_double_assignments_total ${m.double_assignments}`,
+    '# HELP tomato_capacity_violations_total Invariant violation count for rider capacity',
+    '# TYPE tomato_capacity_violations_total gauge',
+    `tomato_capacity_violations_total ${m.capacity_violations}`,
+    '# HELP tomato_tx_retries_total Total Postgres serialization/deadlock transaction retries',
+    '# TYPE tomato_tx_retries_total counter',
+    `tomato_tx_retries_total ${txRetries}`,
+    '# HELP tomato_sse_connections Active order SSE subscriber connections',
+    '# TYPE tomato_sse_connections gauge',
+    `tomato_sse_connections ${sseConnections}`,
+    '# HELP tomato_redis_ops_per_sec Redis instantaneous commands per second',
+    '# TYPE tomato_redis_ops_per_sec gauge',
+    `tomato_redis_ops_per_sec ${redisOpsPerSec}`,
+    '# HELP tomato_support_responses_total Support answers grouped by source',
+    '# TYPE tomato_support_responses_total counter',
+    `tomato_support_responses_total{source="llm"} ${supportCounts.llm}`,
+    `tomato_support_responses_total{source="template"} ${supportCounts.template}`,
+  ];
+
+  return `${lines.join('\n')}\n`;
 }
 
 export async function getOrderDispatchTrace(orderId: string) {

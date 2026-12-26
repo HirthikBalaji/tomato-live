@@ -563,4 +563,17 @@ describe('Feature Extensions Integration Suite', () => {
     );
     expect(loadRes.rows[0].load).toBe(0);
   });
+
+  it('exposes Prometheus /metrics in text/plain 0.0.4 exposition format', async () => {
+    const res = await fetch(`${baseUrl}/metrics`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toContain('text/plain');
+    const text = await res.text();
+    expect(text).toContain('tomato_orders_total{status="PLACED"}');
+    expect(text).toContain('tomato_riders_online');
+    expect(text).toContain('tomato_dispatch_queue_depth{state="waiting"}');
+    expect(text).toContain('tomato_double_assignments_total 0');
+    expect(text).toContain('tomato_capacity_violations_total 0');
+    expect(text).toContain('tomato_redis_ops_per_sec');
+  });
 });

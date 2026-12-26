@@ -20,6 +20,12 @@ const delayedQuerySchema = z.object({
     .optional(),
 });
 
+const supportSourceCounts = { llm: 0, template: 0 };
+
+export function getSupportSourceCounts() {
+  return { ...supportSourceCounts };
+}
+
 export async function supportRoutes(app: FastifyInstance) {
   app.post(
     '/api/support/ask',
@@ -38,6 +44,11 @@ export async function supportRoutes(app: FastifyInstance) {
         callerId: req.authUser!.sub,
         callerRole: req.authUser!.role,
       });
+      if (meta.source === 'llm') {
+        supportSourceCounts.llm++;
+      } else {
+        supportSourceCounts.template++;
+      }
       reply.header('X-Support-Source', meta.source);
       reply.header('X-Support-Tools', JSON.stringify(meta.tool_calls));
       reply.header('X-Support-Latency-Ms', String(meta.latency_ms));

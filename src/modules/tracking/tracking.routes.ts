@@ -64,6 +64,14 @@ class TrackingBroker {
     };
   }
 
+  getActiveSubscriptionCount(): number {
+    let total = 0;
+    for (const set of this.listeners.values()) {
+      total += set.size;
+    }
+    return total;
+  }
+
   async close(): Promise<void> {
     this.listeners.clear();
     if (this.sub) {
