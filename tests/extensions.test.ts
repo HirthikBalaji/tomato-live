@@ -330,4 +330,69 @@ describe('Feature Extensions Integration Suite', () => {
     });
     expect(riderTry.status).toBe(403);
   });
+
+  it('schedules Just-In-Time (JIT) READY transition and dispatch when jit_lead_seconds is set', async () => {
+    const actors = await seedActors(1, 1, 1, 2);
+    const d1 = actors.riders[0];
+    const r1 = actors.restaurants[0];
+    const c1 = actors.customers[0];
+
+    const restRow = await pool.query<{ lat: number; lng: number }>(
+      `SELECT lat, lng FROM restaurants WHERE id = $1`,
+      [r1.id]
+    );
+    await fetch(`${baseUrl}/api/riders/${d1.id}/location`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${d1.token}` },
+      body: JSON.stringify({ lat: restRow.rows[0].lat, lng: restRow.rows[0].lng }),
+    });
+
+    const oRes = await fetch(`${baseUrl}/api/orders`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${c1.token}`,
+        'Idempotency-Key': 'jit-1',
+      },
+      body: JSON.stringify({
+        restaurant_id: r1.id,
+        items: [{ name: 'Slow Roast', quantity: 1, unit_price: 500 }],
+        delivery_location: { lat: 12.978, lng: 77.602 },
+        prep_seconds: 2,
+        jit_lead_seconds: 1,
+      }),
+    });
+    expect(oRes.status).toBe(201);
+    const order = (await oRes.json()) as { id: string; total: number; jit_lead_seconds: number };
+    expect(order.jit_lead_seconds).toBe(1);
+
+    const payBody = JSON.stringify({
+      id: 'evt_jit_1',
+      type: 'payment.succeeded',
+      data: { order_id: order.id, amount: order.total },
+    });
+    await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Signature': signWebhook(payBody) },
+      body: payBody,
+    });
+
+    const accRes = await fetch(`${baseUrl}/api/orders/${order.id}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${r1.token}` },
+      body: JSON.stringify({ status: 'ACCEPTED' }),
+    });
+    expect(accRes.status).toBe(200);
+    const accBody = (await accRes.json()) as { jit_dispatch_at: string | null };
+    expect(accBody.jit_dispatch_at).not.toBeNull();
+
+    // Without calling READY manually, JIT job promotes to READY and offers to d1 ~1s later
+    await waitFor(async () => {
+      const offersRes = await fetch(`${baseUrl}/api/riders/${d1.id}/offers`, {
+        headers: { Authorization: `Bearer ${d1.token}` },
+      });
+      const offersBody = (await offersRes.json()) as { offers: Array<{ order_id: string }> };
+      return offersBody.offers.some((o) => o.order_id === order.id);
+    }, 6000);
+  });
 });

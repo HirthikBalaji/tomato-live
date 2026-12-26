@@ -25,6 +25,7 @@ const createOrderSchema = z.object({
     lng: z.number().min(-180).max(180),
   }),
   prep_seconds: z.number().int().min(0).max(7200).optional(),
+  jit_lead_seconds: z.number().int().min(0).max(3600).optional(),
 });
 
 const statusBodySchema = z.object({
@@ -73,6 +74,7 @@ export async function orderRoutes(app: FastifyInstance) {
         items: body.items,
         deliveryLocation: body.delivery_location,
         prepSeconds: body.prep_seconds,
+        jitLeadSeconds: body.jit_lead_seconds,
       });
 
       const formatted = {
@@ -89,6 +91,8 @@ export async function orderRoutes(app: FastifyInstance) {
           lng: order.delivery_lng,
         },
         prep_seconds: order.prep_seconds,
+        jit_lead_seconds: order.jit_lead_seconds ?? null,
+        jit_dispatch_at: order.jit_dispatch_at ? order.jit_dispatch_at.toISOString() : null,
         eta_seconds: order.eta_seconds,
         placed_at: order.placed_at.toISOString(),
         paid_at: order.paid_at ? order.paid_at.toISOString() : null,

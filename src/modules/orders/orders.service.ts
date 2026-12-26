@@ -3,7 +3,7 @@ import { PoolClient } from 'pg';
 import { pool, withTxRetry } from '../../db/pool';
 import { AppError } from '../../errors';
 import { UserRole } from '../auth/auth.service';
-import { enqueueCapacityFreed, enqueueOrderDispatch } from '../dispatch/dispatch.queue';
+import { enqueueCapacityFreed, enqueueJitReady, enqueueOrderDispatch } from '../dispatch/dispatch.queue';
 import { publishOpsEventAsync } from '../ops/ops.events';
 import { computeEtaSeconds, getRiderSpeedKmh } from '../tracking/eta.service';
 import {
@@ -41,6 +41,8 @@ export interface OrderRow {
   delivery_lat: number;
   delivery_lng: number;
   prep_seconds: number;
+  jit_lead_seconds: number | null;
+  jit_dispatch_at: Date | null;
   eta_seconds: number | null;
   placed_at: Date;
   paid_at: Date | null;
@@ -90,6 +92,8 @@ export function formatOrderResponse(row: OrderRow, liveEta?: number | null) {
       lng: row.delivery_lng,
     },
     prep_seconds: row.prep_seconds,
+    jit_lead_seconds: row.jit_lead_seconds ?? null,
+    jit_dispatch_at: row.jit_dispatch_at ? row.jit_dispatch_at.toISOString() : null,
     eta_seconds: liveEta !== undefined ? liveEta : row.eta_seconds,
     placed_at: row.placed_at.toISOString(),
     paid_at: row.paid_at ? row.paid_at.toISOString() : null,
@@ -128,6 +132,7 @@ export async function createOrderIdempotent(params: {
   items: OrderItem[];
   deliveryLocation: { lat: number; lng: number };
   prepSeconds?: number;
+  jitLeadSeconds?: number;
 }) {
   const requestHash = hashRequestBody(params.rawBodyForHash);
 
@@ -218,9 +223,9 @@ export async function createOrderIdempotent(params: {
     const insertOrder = await client.query<OrderRow>(
       `INSERT INTO orders (
          customer_id, restaurant_id, is_demo, status, payment_status,
-         items, total, delivery_lat, delivery_lng, prep_seconds, eta_seconds
+         items, total, delivery_lat, delivery_lng, prep_seconds, jit_lead_seconds, eta_seconds
        )
-       VALUES ($1, $2, $3, 'PLACED', 'PENDING', $4::jsonb, $5, $6, $7, $8, $9)
+       VALUES ($1, $2, $3, 'PLACED', 'PENDING', $4::jsonb, $5, $6, $7, $8, $9, $10)
        RETURNING *`,
       [
         params.customerId,
@@ -231,6 +236,7 @@ export async function createOrderIdempotent(params: {
         params.deliveryLocation.lat,
         params.deliveryLocation.lng,
         prepSeconds,
+        params.jitLeadSeconds ?? null,
         initialEta,
       ]
     );
@@ -330,6 +336,7 @@ export async function transitionOrderStatus(params: {
 }) {
   let releasedRiderId: string | null = null;
   let shouldEnqueueDispatch = false;
+  let jitDelayMs: number | null = null;
 
   const updatedOrder = await withTxRetry(async (client) => {
     const order = await fetchOrderWithRestaurant(client, params.orderId, true);
@@ -470,6 +477,11 @@ export async function transitionOrderStatus(params: {
        SET status = $1,
            eta_seconds = $2,
            accepted_at = CASE WHEN $1 = 'ACCEPTED' THEN now() ELSE accepted_at END,
+           jit_dispatch_at = CASE
+             WHEN $1 = 'ACCEPTED' AND jit_lead_seconds IS NOT NULL
+               THEN now() + (GREATEST(0, prep_seconds - jit_lead_seconds) * interval '1 second')
+             ELSE jit_dispatch_at
+           END,
            ready_at = CASE WHEN $1 = 'READY' THEN now() ELSE ready_at END,
            picked_up_at = CASE WHEN $1 = 'PICKED_UP' THEN now() ELSE picked_up_at END,
            delivered_at = CASE WHEN $1 = 'DELIVERED' THEN now() ELSE delivered_at END,
@@ -492,6 +504,12 @@ export async function transitionOrderStatus(params: {
     const updated = updRes.rows[0];
     updated.restaurant_lat = order.restaurant_lat;
     updated.restaurant_lng = order.restaurant_lng;
+    if (to === 'ACCEPTED' && updated.jit_lead_seconds !== null) {
+      jitDelayMs = Math.max(
+        0,
+        (updated.prep_seconds - updated.jit_lead_seconds) * 1000
+      );
+    }
 
     // Lock order -> offers -> riders to release capacity exactly once on DELIVERED or CANCELLED
     if (to === 'DELIVERED' || to === 'CANCELLED') {
@@ -593,6 +611,9 @@ export async function transitionOrderStatus(params: {
 
   if (shouldEnqueueDispatch) {
     await enqueueOrderDispatch(updatedOrder.id);
+  }
+  if (jitDelayMs !== null) {
+    await enqueueJitReady(updatedOrder.id, jitDelayMs);
   }
 
   if (releasedRiderId) {

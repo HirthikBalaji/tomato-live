@@ -17,7 +17,9 @@ import {
   enqueueOfferExpiry,
   enqueueOrderDispatch,
   ExpireOfferJob,
+  JitReadyJob,
 } from './dispatch.queue';
+import { transitionOrderStatus } from '../orders/orders.service';
 
 const BATCH_MAX_PICKUP_METERS = 1500;
 const BATCH_MAX_DROP_METERS = 2000;
@@ -681,6 +683,22 @@ export function startDispatchWorker(options?: {
       } else if (job.name === 'capacity-freed') {
         const data = job.data as CapacityFreedJob;
         await processCapacityFreed(data?.riderId);
+      } else if (job.name === 'jit-ready') {
+        const data = job.data as JitReadyJob;
+        const rowRes = await pool.query<{ restaurant_id: string; status: string }>(
+          `SELECT restaurant_id, status FROM orders WHERE id = $1`,
+          [data.orderId]
+        );
+        const row = rowRes.rows[0];
+        if (row && row.status === 'ACCEPTED') {
+          await transitionOrderStatus({
+            orderId: data.orderId,
+            targetStatus: 'READY',
+            actorId: row.restaurant_id,
+            actorRole: 'restaurant',
+            reason: 'jit_dispatch',
+          }).catch(() => {});
+        }
       }
     },
     {

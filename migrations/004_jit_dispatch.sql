@@ -1,0 +1,3 @@
+ALTER TABLE orders
+  ADD COLUMN IF NOT EXISTS jit_lead_seconds INT,
+  ADD COLUMN IF NOT EXISTS jit_dispatch_at TIMESTAMPTZ;

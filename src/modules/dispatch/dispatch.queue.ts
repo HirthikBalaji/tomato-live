@@ -17,6 +17,10 @@ export interface CapacityFreedJob {
   riderId: string;
 }
 
+export interface JitReadyJob {
+  orderId: string;
+}
+
 let queueInstance: Queue | null = null;
 let queueConn: Redis | null = null;
 
@@ -86,6 +90,23 @@ export async function enqueueCapacityFreed(riderId: string): Promise<void> {
       // Deduplicate capacity-freed wakeups globally
       jobId: 'capacity-freed',
       attempts: 2,
+    }
+  );
+}
+
+export async function enqueueJitReady(
+  orderId: string,
+  delayMs: number
+): Promise<void> {
+  const queue = getDispatchQueue();
+  await queue.add(
+    'jit-ready',
+    { orderId } satisfies JitReadyJob,
+    {
+      jobId: `jit-${orderId}`,
+      delay: Math.max(0, Math.round(delayMs)),
+      attempts: 3,
+      backoff: { type: 'fixed', delay: 500 },
     }
   );
 }
