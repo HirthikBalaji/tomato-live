@@ -18,8 +18,12 @@ const envSchema = z.object({
     .optional()
     .transform((v) => v === 'true'),
   LLM_API_KEY: z.string().optional().default(''),
-  LLM_MODEL: z.string().optional().default('gpt-4o-mini'),
-  LLM_BASE_URL: z.string().optional().default('https://api.openai.com/v1'),
+  NVIDIA_API_KEY: z.string().optional().default(''),
+  LLM_MODEL: z.string().optional().default('meta/llama-3.3-70b-instruct'),
+  LLM_BASE_URL: z
+    .string()
+    .optional()
+    .default('https://integrate.api.nvidia.com/v1'),
   ADMIN_EMAIL: z.string().email().optional().or(z.literal('')).default(''),
   ADMIN_PASSWORD: z.string().optional().default(''),
   DISPATCH_RADIUS_METERS: z.coerce.number().positive().default(5000),
@@ -35,7 +39,11 @@ const envSchema = z.object({
 export type Config = z.infer<typeof envSchema>;
 
 export function loadConfig(): Config {
-  return envSchema.parse(process.env);
+  const parsed = envSchema.parse(process.env);
+  if (!parsed.LLM_API_KEY && parsed.NVIDIA_API_KEY) {
+    parsed.LLM_API_KEY = parsed.NVIDIA_API_KEY;
+  }
+  return parsed;
 }
 
 export const config = loadConfig();

@@ -289,6 +289,7 @@ interface LlmToolCall {
 interface LlmMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string | null;
+  name?: string;
   tool_calls?: LlmToolCall[];
   tool_call_id?: string;
 }
@@ -433,6 +434,7 @@ async function callLlmSupport(params: {
 
         messages.push({
           role: 'tool',
+          name: tc.function.name,
           tool_call_id: tc.id,
           content: JSON.stringify(toolOutput),
         });

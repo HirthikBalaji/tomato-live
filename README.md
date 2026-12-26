@@ -49,9 +49,9 @@ npm run simulate  # 100 moving riders (5s pings) & 300 orders in 2 minutes via p
 | `JWT_SECRET` | `dev_jwt_secret_change_in_prod` | HMAC secret for signing/verifying JWTs |
 | `PAYMENT_WEBHOOK_SECRET` | `whsec_aiopen_r2_test` | HMAC-SHA256 secret for `X-Signature` verification |
 | `ENABLE_EVAL_HOOKS` | `false` | Enables `POST /api/eval/actors` when `"true"` |
-| `LLM_API_KEY` | `""` | OpenAI-compatible API key for `POST /api/support/ask` (falls back to template if unset) |
-| `LLM_MODEL` | `gpt-4o-mini` | Chat completions model for support tool calling |
-| `LLM_BASE_URL` | `https://api.openai.com/v1` | Base URL for OpenAI-compatible LLM API |
+| `LLM_API_KEY` | `""` | NVIDIA NIM / OpenAI-compatible API key for `POST /api/support/ask` (also reads `NVIDIA_API_KEY`; falls back to template if unset) |
+| `LLM_MODEL` | `meta/llama-3.3-70b-instruct` | Chat completions model for support tool calling |
+| `LLM_BASE_URL` | `https://integrate.api.nvidia.com/v1` | Base URL for NVIDIA NIM / OpenAI-compatible LLM API |
 | `ADMIN_EMAIL` | `""` | If set with `ADMIN_PASSWORD`, seeds/updates an `admin` user at startup |
 | `ADMIN_PASSWORD` | `""` | Password for the seeded `admin` user (log in via `POST /api/auth/login`) |
 | `DISPATCH_RADIUS_METERS` | `5000` | Normal rider search radius around restaurant |
