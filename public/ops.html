@@ -295,9 +295,17 @@
       </div>
 
       <div class="section" style="flex:1">
-        <h3>Dispatch Trace <span id="trace-order-label" style="color:#f1f5f9"></span></h3>
+        <h3>Dispatch Trace & Replay <span id="trace-order-label" style="color:#f1f5f9"></span></h3>
+        <div id="replay-bar" style="display:none;background:#0f172a;border:1px solid var(--border);border-radius:6px;padding:8px;margin-bottom:8px;">
+          <div style="display:flex;align-items:center;gap:6px;margin-bottom:6px;">
+            <button class="secondary" id="replay-play-btn" style="padding:3px 9px;font-size:11px;">Play</button>
+            <input id="replay-slider" type="range" min="0" max="0" value="0" style="flex:1;" />
+            <button class="secondary" id="replay-clear-btn" style="padding:3px 7px;font-size:11px;">Clear</button>
+          </div>
+          <div id="replay-step-label" style="font-size:11px;color:#cbd5e1;"></div>
+        </div>
         <div class="trace-box" id="trace-box">
-          <div style="color:var(--muted)">Click any order marker on the map to inspect its dispatch rounds.</div>
+          <div style="color:var(--muted)">Click any order marker on the map to inspect its dispatch rounds and time-travel replay.</div>
         </div>
       </div>
     </aside>
@@ -330,7 +338,10 @@
     const orderMarkers = new Map();
     const assignLines = new Map();
     const heatmapLayer = L.layerGroup().addTo(map);
+    const replayLayer = L.layerGroup().addTo(map);
     let heatmapEnabled = false;
+    let replayData = null;
+    let replayTimer = null;
 
     function shortId(id) {
       return id ? id.slice(0, 8) : '-';
@@ -637,7 +648,107 @@
       } catch (err) {
         setMsg('Network error loading trace', '#f87171');
       }
+      loadReplayTimeline(orderId);
     }
+
+    function renderReplayStep(idx) {
+      replayLayer.clearLayers();
+      if (!replayData || !replayData.timeline || replayData.timeline.length === 0) return;
+      const step = replayData.timeline[idx];
+      if (!step) return;
+      document.getElementById('replay-step-label').textContent =
+        `[${idx + 1}/${replayData.timeline.length}] ${new Date(step.timestamp).toLocaleTimeString()} · ${step.label}`;
+
+      const ord = replayData.order;
+      if (step.radius_m) {
+        L.circle([ord.restaurant_lat, ord.restaurant_lng], {
+          radius: step.radius_m,
+          color: step.surge ? '#ef4444' : '#38bdf8',
+          weight: 2,
+          dashArray: '4, 4',
+          fillOpacity: 0.06,
+        }).addTo(replayLayer);
+      }
+
+      const pathPts = [];
+      for (let i = 0; i <= idx; i++) {
+        const s = replayData.timeline[i];
+        if (s.location) pathPts.push([s.location.lat, s.location.lng]);
+      }
+      if (pathPts.length > 1) {
+        L.polyline(pathPts, { color: '#22c55e', weight: 3, opacity: 0.9 }).addTo(replayLayer);
+      }
+      if (pathPts.length > 0) {
+        const lastPt = pathPts[pathPts.length - 1];
+        L.circleMarker(lastPt, {
+          radius: 7,
+          color: '#fff',
+          weight: 2,
+          fillColor: '#22c55e',
+          fillOpacity: 1,
+        }).addTo(replayLayer);
+      }
+    }
+
+    async function loadReplayTimeline(orderId) {
+      if (replayTimer) { clearInterval(replayTimer); replayTimer = null; }
+      const bar = document.getElementById('replay-bar');
+      try {
+        const res = await fetch(`/api/admin/orders/${encodeURIComponent(orderId)}/replay`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) { bar.style.display = 'none'; return; }
+        replayData = await res.json();
+        const len = (replayData.timeline || []).length;
+        if (len === 0) { bar.style.display = 'none'; return; }
+        bar.style.display = 'block';
+        const slider = document.getElementById('replay-slider');
+        slider.min = '0';
+        slider.max = String(len - 1);
+        slider.value = String(len - 1);
+        renderReplayStep(len - 1);
+      } catch {
+        bar.style.display = 'none';
+      }
+    }
+
+    document.getElementById('replay-slider').addEventListener('input', (e) => {
+      if (replayTimer) { clearInterval(replayTimer); replayTimer = null; document.getElementById('replay-play-btn').textContent = 'Play'; }
+      renderReplayStep(Number(e.target.value));
+    });
+
+    document.getElementById('replay-play-btn').addEventListener('click', () => {
+      if (!replayData || !replayData.timeline || !replayData.timeline.length) return;
+      const btn = document.getElementById('replay-play-btn');
+      if (replayTimer) {
+        clearInterval(replayTimer);
+        replayTimer = null;
+        btn.textContent = 'Play';
+        return;
+      }
+      const slider = document.getElementById('replay-slider');
+      let idx = 0;
+      slider.value = '0';
+      renderReplayStep(0);
+      btn.textContent = 'Pause';
+      replayTimer = setInterval(() => {
+        idx++;
+        if (idx >= replayData.timeline.length) {
+          clearInterval(replayTimer);
+          replayTimer = null;
+          btn.textContent = 'Play';
+          return;
+        }
+        slider.value = String(idx);
+        renderReplayStep(idx);
+      }, 650);
+    });
+
+    document.getElementById('replay-clear-btn').addEventListener('click', () => {
+      if (replayTimer) { clearInterval(replayTimer); replayTimer = null; }
+      replayLayer.clearLayers();
+      document.getElementById('replay-bar').style.display = 'none';
+    });
 
     function updateDemoUi(d) {
       const btn = document.getElementById('run-demo-btn');

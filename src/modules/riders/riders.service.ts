@@ -101,6 +101,17 @@ export async function pingRiderLocation(
       location: { lat, lng },
       timestamp,
     });
+
+    redis
+      .pipeline()
+      .rpush(
+        `order:breadcrumbs:${orderId}`,
+        JSON.stringify({ rider_id: riderId, lat, lng, eta_seconds: etaSeconds, timestamp })
+      )
+      .ltrim(`order:breadcrumbs:${orderId}`, -120, -1)
+      .expire(`order:breadcrumbs:${orderId}`, 86400)
+      .exec()
+      .catch(() => {});
   }
 
   return { ok: true, timestamp };

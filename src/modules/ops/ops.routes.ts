@@ -12,6 +12,7 @@ import {
   getGeoZoneSummary,
   getOpsSnapshot,
   getOrderDispatchTrace,
+  getOrderReplayTimeline,
   getPrometheusMetrics,
   getSupplyDemandHeatmap,
   opsStreamBroker,
@@ -106,6 +107,21 @@ export async function opsRoutes(app: FastifyInstance) {
     async (req) => {
       const { id } = orderTraceParamsSchema.parse(req.params);
       return getOrderDispatchTrace(id);
+    }
+  );
+
+  app.get(
+    '/api/admin/orders/:id/replay',
+    {
+      preHandler: [authenticate, requireRole('admin')],
+      schema: {
+        tags: ['ops', 'admin'],
+        summary: 'Get full chronological order replay timeline (events, dispatch rounds, rider breadcrumbs)',
+      },
+    },
+    async (req) => {
+      const { id } = orderTraceParamsSchema.parse(req.params);
+      return getOrderReplayTimeline(id);
     }
   );
 

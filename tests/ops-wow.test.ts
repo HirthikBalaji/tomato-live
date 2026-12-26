@@ -169,4 +169,69 @@ describe('Ops Console Wow Features Integration Suite', () => {
     expect(body.cells.some((c) => c.waiting_orders >= 1 && c.level === 'red')).toBe(true);
     expect(body.surge_restaurants.length).toBeGreaterThanOrEqual(1);
   });
+
+  it('returns unified chronological replay timeline with order events, dispatch rounds, and rider breadcrumbs', async () => {
+    const admin = await createAdminActor();
+    const { actors, order } = await seedOrderInReady();
+    const d1 = actors.riders[0];
+
+    // Ping rider near restaurant so dispatch assigns d1 and records breadcrumbs after accept
+    const restRow = await pool.query<{ lat: number; lng: number }>(
+      `SELECT r.lat, r.lng FROM orders o JOIN restaurants r ON r.id = o.restaurant_id WHERE o.id = $1`,
+      [order.id]
+    );
+    await fetch(`${baseUrl}/api/riders/${d1.id}/location`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${d1.token}` },
+      body: JSON.stringify({ lat: restRow.rows[0].lat, lng: restRow.rows[0].lng }),
+    });
+
+    await fetch(`${baseUrl}/api/admin/orders/${order.id}/redispatch`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+
+    let offerId = '';
+    for (let i = 0; i < 40; i++) {
+      const oRes = await fetch(`${baseUrl}/api/riders/${d1.id}/offers`, {
+        headers: { Authorization: `Bearer ${d1.token}` },
+      });
+      const oBody = (await oRes.json()) as { offers: Array<{ offer_id: string }> };
+      if (oBody.offers.length > 0) {
+        offerId = oBody.offers[0].offer_id;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    expect(offerId).toBeTruthy();
+
+    await fetch(`${baseUrl}/api/riders/${d1.id}/offers/${offerId}/accept`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${d1.token}` },
+    });
+
+    // Send GPS breadcrumb while assigned
+    await fetch(`${baseUrl}/api/riders/${d1.id}/location`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${d1.token}` },
+      body: JSON.stringify({ lat: 12.974, lng: 77.597 }),
+    });
+
+    const replayRes = await fetch(`${baseUrl}/api/admin/orders/${order.id}/replay`, {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(replayRes.status).toBe(200);
+    const replay = (await replayRes.json()) as {
+      order: { id: string };
+      rounds: unknown[];
+      breadcrumbs: Array<{ lat: number; lng: number }>;
+      timeline: Array<{ kind: string }>;
+    };
+    expect(replay.order.id).toBe(order.id);
+    expect(replay.rounds.length).toBeGreaterThanOrEqual(1);
+    expect(replay.breadcrumbs.length).toBeGreaterThanOrEqual(1);
+    expect(replay.timeline.some((s) => s.kind === 'order_event')).toBe(true);
+    expect(replay.timeline.some((s) => s.kind === 'dispatch_round')).toBe(true);
+    expect(replay.timeline.some((s) => s.kind === 'location')).toBe(true);
+  });
 });

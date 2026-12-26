@@ -15,6 +15,7 @@ import {
   RIDER_LAST_SEEN_KEY,
 } from '../tracking/pubsub';
 import {
+  DispatchTraceCandidate,
   DispatchTraceRound,
   OPS_EVENTS_CHANNEL,
   OPS_FEED_KEY,
@@ -365,6 +366,145 @@ export async function getSupplyDemandHeatmap() {
       radius_m: surgeRadius,
     })),
     timestamp: new Date().toISOString(),
+  };
+}
+
+export async function getOrderReplayTimeline(orderId: string) {
+  const orderRes = await pool.query<{
+    id: string;
+    status: string;
+    restaurant_id: string;
+    rider_id: string | null;
+    delivery_lat: number;
+    delivery_lng: number;
+    restaurant_lat: number;
+    restaurant_lng: number;
+    placed_at: Date;
+    accepted_at: Date | null;
+    ready_at: Date | null;
+    assigned_at: Date | null;
+    picked_up_at: Date | null;
+    delivered_at: Date | null;
+    cancelled_at: Date | null;
+  }>(
+    `SELECT o.id, o.status, o.restaurant_id, o.rider_id,
+            o.delivery_lat, o.delivery_lng,
+            r.lat AS restaurant_lat, r.lng AS restaurant_lng,
+            o.placed_at, o.accepted_at, o.ready_at, o.assigned_at,
+            o.picked_up_at, o.delivered_at, o.cancelled_at
+     FROM orders o
+     JOIN restaurants r ON r.id = o.restaurant_id
+     WHERE o.id = $1`,
+    [orderId]
+  );
+  const order = orderRes.rows[0];
+  if (!order) {
+    throw new AppError(404, 'ORDER_NOT_FOUND', 'Order not found');
+  }
+
+  const [eventsRes, offersRes, rawRounds, rawBreadcrumbs] = await Promise.all([
+    pool.query<{
+      id: number;
+      from_status: string | null;
+      to_status: string;
+      actor_role: string;
+      metadata: Record<string, unknown>;
+      created_at: Date;
+    }>(
+      `SELECT id, from_status, to_status, actor_role, metadata, created_at
+       FROM order_events
+       WHERE order_id = $1
+       ORDER BY id ASC`,
+      [orderId]
+    ),
+    pool.query<{
+      id: string;
+      rider_id: string;
+      status: string;
+      created_at: Date;
+      accepted_at: Date | null;
+      resolved_at: Date | null;
+    }>(
+      `SELECT id, rider_id, status, created_at, accepted_at, resolved_at
+       FROM offers
+       WHERE order_id = $1
+       ORDER BY created_at ASC`,
+      [orderId]
+    ),
+    redis.lrange(`dispatch:trace:${orderId}`, 0, -1),
+    redis.lrange(`order:breadcrumbs:${orderId}`, 0, -1),
+  ]);
+
+  const rounds = rawRounds.map((raw, idx) => ({
+    round: idx + 1,
+    ...(JSON.parse(raw) as DispatchTraceRound),
+  }));
+
+  const breadcrumbs = rawBreadcrumbs
+    .map((raw) => {
+      try {
+        return JSON.parse(raw) as {
+          rider_id: string;
+          lat: number;
+          lng: number;
+          eta_seconds: number | null;
+          timestamp: string;
+        };
+      } catch {
+        return null;
+      }
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null);
+
+  type ReplayStep = {
+    timestamp: string;
+    kind: 'order_event' | 'dispatch_round' | 'location';
+    label: string;
+    round?: number;
+    surge?: boolean;
+    radius_m?: number;
+    candidates?: DispatchTraceCandidate[];
+    location?: { lat: number; lng: number };
+  };
+
+  const timeline: ReplayStep[] = [];
+  for (const ev of eventsRes.rows) {
+    timeline.push({
+      timestamp: ev.created_at.toISOString(),
+      kind: 'order_event',
+      label: ev.from_status
+        ? `${ev.from_status} -> ${ev.to_status} (${ev.actor_role})`
+        : `${ev.to_status} (${ev.actor_role})`,
+    });
+  }
+  for (const rd of rounds) {
+    timeline.push({
+      timestamp: rd.timestamp,
+      kind: 'dispatch_round',
+      label: `Dispatch Round ${rd.round}${rd.surge ? ' [SURGE]' : ''} (${rd.candidates.length} candidates)`,
+      round: rd.round,
+      surge: rd.surge,
+      radius_m: rd.radius_m,
+      candidates: rd.candidates,
+    });
+  }
+  for (const bc of breadcrumbs) {
+    timeline.push({
+      timestamp: bc.timestamp,
+      kind: 'location',
+      label: `Rider ping (${bc.lat.toFixed(4)}, ${bc.lng.toFixed(4)})`,
+      location: { lat: bc.lat, lng: bc.lng },
+    });
+  }
+
+  timeline.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+
+  return {
+    order,
+    offers: offersRes.rows,
+    rounds,
+    breadcrumbs,
+    timeline,
   };
 }
 
