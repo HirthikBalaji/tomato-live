@@ -485,4 +485,82 @@ describe('Feature Extensions Integration Suite', () => {
     );
     expect(paidRow.rows[0].status).toBe('PLACED');
   });
+
+  it('handles payment.failed and payment.refunded webhooks atomically and releases capacity on pre-pickup refund', async () => {
+    const actors = await seedActors(1, 1, 1, 1);
+    const d1 = actors.riders[0];
+    const r1 = actors.restaurants[0];
+    const c1 = actors.customers[0];
+
+    const restRow = await pool.query<{ lat: number; lng: number }>(
+      `SELECT lat, lng FROM restaurants WHERE id = $1`,
+      [r1.id]
+    );
+    await fetch(`${baseUrl}/api/riders/${d1.id}/location`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${d1.token}` },
+      body: JSON.stringify({ lat: restRow.rows[0].lat, lng: restRow.rows[0].lng }),
+    });
+
+    // 1) payment.failed cancels PLACED order
+    const failOrderRes = await fetch(`${baseUrl}/api/orders`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${c1.token}`,
+        'Idempotency-Key': 'pay-fail-1',
+      },
+      body: JSON.stringify({
+        restaurant_id: r1.id,
+        items: [{ name: 'Poha', quantity: 1, unit_price: 150 }],
+        delivery_location: { lat: 12.978, lng: 77.602 },
+      }),
+    });
+    const failOrder = (await failOrderRes.json()) as { id: string; total: number };
+    const failBody = JSON.stringify({
+      id: 'evt_fail_1',
+      type: 'payment.failed',
+      data: { order_id: failOrder.id, amount: failOrder.total },
+    });
+    const failWh = await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Signature': signWebhook(failBody) },
+      body: failBody,
+    });
+    expect(failWh.status).toBe(200);
+    const failJson = (await failWh.json()) as { payment_status: string; status: string };
+    expect(failJson.payment_status).toBe('FAILED');
+    expect(failJson.status).toBe('CANCELLED');
+
+    // 2) payment.refunded on assigned READY order cancels it and frees rider capacity
+    const readyOrder = await createReadyOrder(c1.token, r1.id, r1.token, 'pay-refund-1');
+    await waitFor(async () => {
+      const res = await fetch(`${baseUrl}/api/riders/${d1.id}/offers`, {
+        headers: { Authorization: `Bearer ${d1.token}` },
+      });
+      const body = (await res.json()) as { offers: Array<{ order_id: string }> };
+      return body.offers.some((o) => o.order_id === readyOrder.id);
+    });
+
+    const refBody = JSON.stringify({
+      id: 'evt_refund_1',
+      type: 'payment.refunded',
+      data: { order_id: readyOrder.id, amount: readyOrder.total },
+    });
+    const refWh = await fetch(`${baseUrl}/api/payments/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Signature': signWebhook(refBody) },
+      body: refBody,
+    });
+    expect(refWh.status).toBe(200);
+    const refJson = (await refWh.json()) as { payment_status: string; status: string };
+    expect(refJson.payment_status).toBe('REFUNDED');
+    expect(refJson.status).toBe('CANCELLED');
+
+    const loadRes = await pool.query<{ load: number }>(
+      `SELECT load FROM riders WHERE id = $1`,
+      [d1.id]
+    );
+    expect(loadRes.rows[0].load).toBe(0);
+  });
 });

@@ -36,7 +36,7 @@ export interface OrderRow {
   rider_id: string | null;
   is_demo: boolean;
   status: OrderStatus;
-  payment_status: 'PENDING' | 'SUCCEEDED';
+  payment_status: 'PENDING' | 'SUCCEEDED' | 'FAILED' | 'REFUNDED';
   items: OrderItem[];
   total: number;
   delivery_lat: number;
