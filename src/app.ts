@@ -103,6 +103,9 @@ export async function buildApp(options?: {
     },
   });
 
+  app.get('/', { schema: { hide: true } }, async (_req, reply) =>
+    reply.redirect('/docs')
+  );
   app.get('/health', async () => ({ ok: true }));
 
   await app.register(authRoutes);

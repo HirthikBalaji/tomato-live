@@ -415,4 +415,14 @@ describe('Phase 1 & 2: Auth, Eval, Orders, Idempotency, State Machine, Webhooks'
     expect((await setStatus(o3.id, r1.token, 'READY')).status).toBe(200);
     expect((await setStatus(o3.id, admin.token, 'CANCELLED')).status).toBe(200);
   });
+
+  it('GET / redirects to /docs and GET /health returns 200', async () => {
+    const rootRes = await fetch(`${baseUrl}/`, { redirect: 'manual' });
+    expect(rootRes.status).toBe(302);
+    expect(rootRes.headers.get('location')).toBe('/docs');
+
+    const healthRes = await fetch(`${baseUrl}/health`);
+    expect(healthRes.status).toBe(200);
+    expect(await healthRes.json()).toEqual({ ok: true });
+  });
 });
