@@ -24,6 +24,78 @@ import { transitionOrderStatus } from '../orders/orders.service';
 const BATCH_MAX_PICKUP_METERS = 1500;
 const BATCH_MAX_DROP_METERS = 2000;
 const BATCH_MAX_DETOUR_METERS = 2500;
+const BATCH_MAX_FRESHNESS_ELAPSED_SECONDS = 1200;
+const BATCH_MAX_SECOND_PICKUP_PREP_SECONDS = 600;
+
+export interface BatchEvaluation {
+  compatible: boolean;
+  sequence: 'combined_pickup' | 'drop_then_pickup' | null;
+  detourMeters: number;
+  reason?: 'distance_exceeded' | 'detour_exceeded' | 'freshness_penalty';
+}
+
+export function evaluateBatchCandidate(
+  existingPickup: LatLng,
+  existingDrop: LatLng,
+  newPickup: LatLng,
+  newDrop: LatLng,
+  options?: {
+    existingPickedUp?: boolean;
+    existingElapsedSeconds?: number;
+    newPrepSeconds?: number;
+  }
+): BatchEvaluation {
+  const pickupDist = haversineMeters(existingPickup, newPickup);
+  const dropDist = haversineMeters(existingDrop, newDrop);
+  if (pickupDist > BATCH_MAX_PICKUP_METERS || dropDist > BATCH_MAX_DROP_METERS) {
+    return {
+      compatible: false,
+      sequence: null,
+      detourMeters: Infinity,
+      reason: 'distance_exceeded',
+    };
+  }
+
+  if (
+    options?.existingPickedUp &&
+    ((options.existingElapsedSeconds ?? 0) > BATCH_MAX_FRESHNESS_ELAPSED_SECONDS ||
+      (options.newPrepSeconds ?? 0) > BATCH_MAX_SECOND_PICKUP_PREP_SECONDS)
+  ) {
+    return {
+      compatible: false,
+      sequence: null,
+      detourMeters: Infinity,
+      reason: 'freshness_penalty',
+    };
+  }
+
+  const directExisting = haversineMeters(existingPickup, existingDrop);
+  const directNew = haversineMeters(newPickup, newDrop);
+  const separateDist = directExisting + directNew;
+
+  // Compare two valid multi-stop sequences:
+  // 1) combined_pickup: P1 -> P2 -> D1 -> D2
+  const seqCombined =
+    pickupDist + haversineMeters(newPickup, existingDrop) + dropDist;
+  // 2) drop_then_pickup: P1 -> D1 -> P2 -> D2
+  const seqChained =
+    directExisting + haversineMeters(existingDrop, newPickup) + directNew;
+
+  const sequence = seqCombined <= seqChained ? 'combined_pickup' : 'drop_then_pickup';
+  const bestDist = Math.min(seqCombined, seqChained);
+  const detourMeters = Math.round(bestDist - separateDist);
+
+  if (detourMeters > BATCH_MAX_DETOUR_METERS) {
+    return {
+      compatible: false,
+      sequence,
+      detourMeters,
+      reason: 'detour_exceeded',
+    };
+  }
+
+  return { compatible: true, sequence, detourMeters };
+}
 
 export function isBatchCompatible(
   existingPickup: LatLng,
@@ -31,22 +103,8 @@ export function isBatchCompatible(
   newPickup: LatLng,
   newDrop: LatLng
 ): boolean {
-  const pickupDist = haversineMeters(existingPickup, newPickup);
-  const dropDist = haversineMeters(existingDrop, newDrop);
-  if (pickupDist > BATCH_MAX_PICKUP_METERS || dropDist > BATCH_MAX_DROP_METERS) {
-    return false;
-  }
-
-  // Compare direct routes vs batched route: existingPickup -> newPickup -> existingDrop -> newDrop
-  const separateDist =
-    haversineMeters(existingPickup, existingDrop) +
-    haversineMeters(newPickup, newDrop);
-  const batchedDist =
-    pickupDist +
-    haversineMeters(newPickup, existingDrop) +
-    dropDist;
-  const detour = batchedDist - separateDist;
-  return detour <= BATCH_MAX_DETOUR_METERS;
+  return evaluateBatchCandidate(existingPickup, existingDrop, newPickup, newDrop)
+    .compatible;
 }
 
 export async function isSurgeCondition(
@@ -131,7 +189,8 @@ async function rankCandidatesWithTrace(
   excludedSet: Set<string>,
   orderPickup: LatLng,
   orderDrop: LatLng,
-  isDemo = false
+  isDemo = false,
+  newPrepSeconds = 0
 ): Promise<{
   candidates: string[];
   riderMetaMap: Map<string, { load: number; capacity: number }>;
@@ -180,7 +239,12 @@ async function rankCandidatesWithTrace(
 
   const activeByRider = new Map<
     string,
-    Array<{ pickup: LatLng; drop: LatLng }>
+    Array<{
+      pickup: LatLng;
+      drop: LatLng;
+      pickedUp: boolean;
+      elapsedSeconds: number;
+    }>
   >();
 
   if (loadedIds.length > 0) {
@@ -190,9 +254,13 @@ async function rankCandidatesWithTrace(
       r_lng: number;
       d_lat: number;
       d_lng: number;
+      order_status: string;
+      picked_up_at: Date | null;
+      ready_at: Date | null;
     }>(
       `SELECT f.rider_id, rest.lat AS r_lat, rest.lng AS r_lng,
-              o.delivery_lat AS d_lat, o.delivery_lng AS d_lng
+              o.delivery_lat AS d_lat, o.delivery_lng AS d_lng,
+              o.status AS order_status, o.picked_up_at, o.ready_at
        FROM offers f
        JOIN orders o ON o.id = f.order_id
        JOIN restaurants rest ON rest.id = o.restaurant_id
@@ -201,18 +269,25 @@ async function rankCandidatesWithTrace(
       [loadedIds]
     );
 
+    const nowMs = Date.now();
     for (const row of activeRes.rows) {
       const list = activeByRider.get(row.rider_id) ?? [];
+      const refTime = row.picked_up_at ?? row.ready_at;
+      const elapsedSeconds = refTime
+        ? Math.max(0, (nowMs - refTime.getTime()) / 1000)
+        : 0;
       list.push({
         pickup: { lat: row.r_lat, lng: row.r_lng },
         drop: { lat: row.d_lat, lng: row.d_lng },
+        pickedUp: row.order_status === 'PICKED_UP',
+        elapsedSeconds,
       });
       activeByRider.set(row.rider_id, list);
     }
   }
 
   const idleTier: string[] = [];
-  const batchTier: string[] = [];
+  const batchTierWithDetour: Array<{ riderId: string; detourMeters: number }> = [];
 
   for (const rid of eligibleGeoIds) {
     const rider = riderMetaMap.get(rid);
@@ -238,20 +313,36 @@ async function rankCandidatesWithTrace(
     }
 
     const activeOrders = activeByRider.get(rid) ?? [];
-    const compatible =
-      activeOrders.length > 0 &&
-      activeOrders.every((ao) =>
-        isBatchCompatible(ao.pickup, ao.drop, orderPickup, orderDrop)
-      );
+    if (activeOrders.length === 0) {
+      preSkipReasons.set(rid, 'not_batch_compatible');
+      continue;
+    }
+
+    let maxDetour = 0;
+    let compatible = true;
+    for (const ao of activeOrders) {
+      const ev = evaluateBatchCandidate(ao.pickup, ao.drop, orderPickup, orderDrop, {
+        existingPickedUp: ao.pickedUp,
+        existingElapsedSeconds: ao.elapsedSeconds,
+        newPrepSeconds,
+      });
+      if (!ev.compatible) {
+        compatible = false;
+        break;
+      }
+      maxDetour = Math.max(maxDetour, ev.detourMeters);
+    }
+
     if (compatible) {
-      batchTier.push(rid);
+      batchTierWithDetour.push({ riderId: rid, detourMeters: maxDetour });
     } else {
       preSkipReasons.set(rid, 'not_batch_compatible');
     }
   }
 
+  batchTierWithDetour.sort((a, b) => a.detourMeters - b.detourMeters);
   return {
-    candidates: [...idleTier, ...batchTier],
+    candidates: [...idleTier, ...batchTierWithDetour.map((b) => b.riderId)],
     riderMetaMap,
     preSkipReasons,
   };
@@ -274,12 +365,13 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
     rider_id: string | null;
     is_demo: boolean;
     dispatch_attempts: number;
+    prep_seconds: number;
     delivery_lat: number;
     delivery_lng: number;
     restaurant_lat: number;
     restaurant_lng: number;
   }>(
-    `SELECT o.id, o.status, o.rider_id, o.is_demo, o.dispatch_attempts,
+    `SELECT o.id, o.status, o.rider_id, o.is_demo, o.dispatch_attempts, o.prep_seconds,
             o.delivery_lat, o.delivery_lng,
             r.lat AS restaurant_lat, r.lng AS restaurant_lng
      FROM orders o
@@ -335,7 +427,8 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
       excludedSet,
       { lat: orderInfo.restaurant_lat, lng: orderInfo.restaurant_lng },
       { lat: orderInfo.delivery_lat, lng: orderInfo.delivery_lng },
-      isDemo
+      isDemo,
+      orderInfo.prep_seconds
     );
   const ttlMs = getOfferTtlMs();
   const ttlSeconds = ttlMs / 1000;

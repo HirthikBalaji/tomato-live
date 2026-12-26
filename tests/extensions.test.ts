@@ -5,6 +5,7 @@ import { pool } from '../src/db/pool';
 import { closeDispatchQueue } from '../src/modules/dispatch/dispatch.queue';
 import {
   DispatchRuntime,
+  evaluateBatchCandidate,
   startDispatchWorker,
 } from '../src/modules/dispatch/dispatch.worker';
 import { trackingBroker } from '../src/modules/tracking/tracking.routes';
@@ -394,5 +395,34 @@ describe('Feature Extensions Integration Suite', () => {
       const offersBody = (await offersRes.json()) as { offers: Array<{ order_id: string }> };
       return offersBody.offers.some((o) => o.order_id === order.id);
     }, 6000);
+  });
+
+  it('evaluates optimal multi-stop batch sequence and enforces freshness penalty on already picked-up orders', () => {
+    const p1 = { lat: 12.9716, lng: 77.5946 };
+    const d1 = { lat: 12.976, lng: 77.5946 };
+    const p2 = { lat: 12.978, lng: 77.5946 };
+    const d2 = { lat: 12.982, lng: 77.5946 };
+
+    // P1 -> D1 -> P2 -> D2 has lower detour than P1 -> P2 -> D1 -> D2
+    const seqEval = evaluateBatchCandidate(p1, d1, p2, d2);
+    expect(seqEval.compatible).toBe(true);
+    expect(seqEval.sequence).toBe('drop_then_pickup');
+
+    // Already PICKED_UP + long elapsed freshness time rejects batching
+    const staleEval = evaluateBatchCandidate(p1, d1, p2, d2, {
+      existingPickedUp: true,
+      existingElapsedSeconds: 1500,
+    });
+    expect(staleEval.compatible).toBe(false);
+    expect(staleEval.reason).toBe('freshness_penalty');
+
+    // Already PICKED_UP + high prep wait at second restaurant rejects batching
+    const slowPrepEval = evaluateBatchCandidate(p1, d1, p2, d2, {
+      existingPickedUp: true,
+      existingElapsedSeconds: 60,
+      newPrepSeconds: 900,
+    });
+    expect(slowPrepEval.compatible).toBe(false);
+    expect(slowPrepEval.reason).toBe('freshness_penalty');
   });
 });
