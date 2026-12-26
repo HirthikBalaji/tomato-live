@@ -294,6 +294,16 @@
         <div class="feed" id="delayed-box" style="max-height:140px;"></div>
       </div>
 
+      <div class="section">
+        <h3>Ops Copilot (AI Diagnosis)</h3>
+        <form id="copilot-form" style="display:flex;gap:6px;margin-bottom:6px;">
+          <input id="copilot-q" type="text" placeholder="Why are orders waiting?" style="flex:1;padding:6px 8px;border-radius:6px;border:1px solid var(--border);background:#0f172a;color:var(--text);font-size:12px;" />
+          <button type="submit" style="padding:6px 10px;font-size:12px;">Ask</button>
+        </form>
+        <div id="copilot-answer" style="font-size:11px;color:#cbd5e1;background:#0f172a;border:1px solid var(--border);border-radius:6px;padding:7px;display:none;"></div>
+        <div id="copilot-refs" style="display:flex;flex-wrap:wrap;gap:4px;margin-top:5px;"></div>
+      </div>
+
       <div class="section" style="flex:1">
         <h3>Dispatch Trace & Replay <span id="trace-order-label" style="color:#f1f5f9"></span></h3>
         <div id="replay-bar" style="display:none;background:#0f172a;border:1px solid var(--border);border-radius:6px;padding:8px;margin-bottom:8px;">
@@ -842,16 +852,17 @@
           row.style.gap = '6px';
 
           const left = document.createElement('div');
+          const oid = item.order_id || item.id;
           const code = document.createElement('code');
-          code.textContent = shortId(item.id);
+          code.textContent = shortId(oid);
           left.appendChild(code);
           left.appendChild(document.createTextNode(` ${item.status} · ${item.delay_reason}`));
           left.addEventListener('click', () => {
-            const ord = ordersState.get(item.id);
+            const ord = ordersState.get(oid);
             if (ord && ord.delivery_lat && ord.delivery_lng) {
               map.panTo([ord.delivery_lat, ord.delivery_lng]);
             }
-            loadDispatchTrace(item.id);
+            loadDispatchTrace(oid);
           });
           row.appendChild(left);
 
@@ -864,11 +875,11 @@
             btn.addEventListener('click', async (ev) => {
               ev.stopPropagation();
               btn.disabled = true;
-              await fetch(`/api/admin/orders/${encodeURIComponent(item.id)}/redispatch`, {
+              await fetch(`/api/admin/orders/${encodeURIComponent(oid)}/redispatch`, {
                 method: 'POST',
                 headers: { Authorization: `Bearer ${token}` },
               });
-              loadDispatchTrace(item.id);
+              loadDispatchTrace(oid);
             });
             row.appendChild(btn);
           }
@@ -985,6 +996,45 @@
       sessionStorage.setItem('tomato_ops_token', token);
       document.getElementById('login-overlay').style.display = 'none';
       connectOpsStream();
+    });
+
+    document.getElementById('copilot-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const input = document.getElementById('copilot-q');
+      const question = input.value.trim();
+      if (!question || !token) return;
+      const ansEl = document.getElementById('copilot-answer');
+      const refsEl = document.getElementById('copilot-refs');
+      ansEl.style.display = 'block';
+      ansEl.textContent = 'Analyzing live dispatch state...';
+      refsEl.replaceChildren();
+      try {
+        const res = await fetch('/api/admin/ask', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ question, order_id: selectedOrderId || undefined }),
+        });
+        const data = await res.json();
+        ansEl.textContent = `[${data.source}] ${data.answer || 'No response'}`;
+        for (const oid of data.referenced_order_ids || []) {
+          const btn = document.createElement('button');
+          btn.className = 'secondary';
+          btn.type = 'button';
+          btn.style.padding = '2px 6px';
+          btn.style.fontSize = '10px';
+          btn.textContent = `Inspect ${shortId(oid)}`;
+          btn.addEventListener('click', () => {
+            const ord = ordersState.get(oid);
+            if (ord && ord.delivery_lat && ord.delivery_lng) {
+              map.panTo([ord.delivery_lat, ord.delivery_lng]);
+            }
+            loadDispatchTrace(oid);
+          });
+          refsEl.appendChild(btn);
+        }
+      } catch {
+        ansEl.textContent = 'Copilot request failed.';
+      }
     });
 
     document.getElementById('run-demo-btn').addEventListener('click', async () => {

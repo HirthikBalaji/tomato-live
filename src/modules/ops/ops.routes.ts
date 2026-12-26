@@ -7,6 +7,7 @@ import { AppError } from '../../errors';
 import { pool } from '../../db/pool';
 import { enqueueOrderDispatch } from '../dispatch/dispatch.queue';
 import { getDemoStatus, startDemoRun, stopDemoRun } from './demo.service';
+import { askOpsCopilot } from './ops.copilot';
 import {
   getAdminMetrics,
   getGeoZoneSummary,
@@ -20,6 +21,11 @@ import {
 
 const orderTraceParamsSchema = z.object({
   id: z.string().uuid(),
+});
+
+const opsAskBodySchema = z.object({
+  question: z.string().min(1).max(1000),
+  order_id: z.string().uuid().optional(),
 });
 
 export async function opsRoutes(app: FastifyInstance) {
@@ -168,6 +174,24 @@ export async function opsRoutes(app: FastifyInstance) {
     async (_req, reply) => {
       const status = await startDemoRun(app);
       return reply.status(202).send(status);
+    }
+  );
+
+  app.post(
+    '/api/admin/ask',
+    {
+      preHandler: [authenticate, requireRole('admin')],
+      schema: {
+        tags: ['ops', 'admin'],
+        summary: 'Admin Ops Copilot grounded in live metrics, delayed orders, and dispatch traces',
+      },
+    },
+    async (req) => {
+      const body = opsAskBodySchema.parse(req.body);
+      return askOpsCopilot({
+        question: body.question,
+        orderId: body.order_id,
+      });
     }
   );
 

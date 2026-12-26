@@ -234,4 +234,43 @@ describe('Ops Console Wow Features Integration Suite', () => {
     expect(replay.timeline.some((s) => s.kind === 'dispatch_round')).toBe(true);
     expect(replay.timeline.some((s) => s.kind === 'location')).toBe(true);
   });
+
+  it('provides grounded Ops Copilot diagnosis via POST /api/admin/ask (admin-only)', async () => {
+    const admin = await createAdminActor();
+    const { actors, order } = await seedOrderInReady();
+
+    // Customer cannot call /api/admin/ask
+    const custForbidden = await fetch(`${baseUrl}/api/admin/ask`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${actors.customers[0].token}`,
+      },
+      body: JSON.stringify({ question: 'Why is this delayed?', order_id: order.id }),
+    });
+    expect(custForbidden.status).toBe(403);
+
+    const askRes = await fetch(`${baseUrl}/api/admin/ask`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${admin.token}`,
+      },
+      body: JSON.stringify({
+        question: 'Summarize fleet status and this order',
+        order_id: order.id,
+      }),
+    });
+    expect(askRes.status).toBe(200);
+    const body = (await askRes.json()) as {
+      answer: string;
+      source: string;
+      referenced_order_ids: string[];
+      metrics_snapshot: { double_assignments: number };
+    };
+    expect(body.answer.length).toBeGreaterThan(10);
+    expect(['llm', 'template']).toContain(body.source);
+    expect(body.referenced_order_ids).toContain(order.id);
+    expect(body.metrics_snapshot.double_assignments).toBe(0);
+  });
 });
