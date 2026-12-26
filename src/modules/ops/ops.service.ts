@@ -250,6 +250,124 @@ export async function getGeoZoneSummary() {
   return { zones, zone_sharding_enabled: config.DISPATCH_USE_ZONE_SHARDING };
 }
 
+const HEATMAP_CELL_DEGREES = 0.01;
+
+export async function getSupplyDemandHeatmap() {
+  const cutoffMs = Date.now() - config.RIDER_OFFLINE_SECONDS * 1000;
+  const [onlineRealIds, onlineDemoIds, ridersRes, waitingRes] = await Promise.all([
+    redis.zrangebyscore(RIDER_LAST_SEEN_KEY, cutoffMs, '+inf'),
+    redis.zrangebyscore(RIDER_LAST_SEEN_DEMO_KEY, cutoffMs, '+inf'),
+    pool.query<{ id: string; load: number; capacity: number; availability: string }>(
+      `SELECT id, load, capacity, availability FROM riders`
+    ),
+    pool.query<{
+      restaurant_id: string;
+      restaurant_name: string;
+      lat: number;
+      lng: number;
+      waiting_count: number;
+    }>(
+      `SELECT r.id AS restaurant_id, r.name AS restaurant_name, r.lat, r.lng,
+              count(o.id)::int AS waiting_count
+       FROM orders o
+       JOIN restaurants r ON r.id = o.restaurant_id
+       WHERE o.status = 'READY'
+         AND o.rider_id IS NULL
+       GROUP BY r.id, r.name, r.lat, r.lng`
+    ),
+  ]);
+
+  const riderMap = new Map(ridersRes.rows.map((r) => [r.id, r]));
+  const cellMap = new Map<
+    string,
+    { cx: number; cy: number; waiting_orders: number; free_capacity: number; total_riders: number }
+  >();
+
+  const ensureCell = (lat: number, lng: number) => {
+    const cx = Math.floor(lat / HEATMAP_CELL_DEGREES);
+    const cy = Math.floor(lng / HEATMAP_CELL_DEGREES);
+    const key = `${cx}:${cy}`;
+    let entry = cellMap.get(key);
+    if (!entry) {
+      entry = { cx, cy, waiting_orders: 0, free_capacity: 0, total_riders: 0 };
+      cellMap.set(key, entry);
+    }
+    return entry;
+  };
+
+  const addRidersFromGeo = async (ids: string[], geoKey: string) => {
+    if (ids.length === 0) return;
+    const positions = await redis.geopos(geoKey, ...ids);
+    for (let i = 0; i < ids.length; i++) {
+      const pos = positions[i];
+      if (!pos || pos[0] === null || pos[1] === null) continue;
+      const meta = riderMap.get(ids[i]);
+      const cell = ensureCell(Number(pos[1]), Number(pos[0]));
+      cell.total_riders++;
+      if (meta && meta.availability === 'AVAILABLE') {
+        cell.free_capacity += Math.max(0, meta.capacity - meta.load);
+      }
+    }
+  };
+
+  await Promise.all([
+    addRidersFromGeo(onlineRealIds, RIDER_GEO_KEY),
+    addRidersFromGeo(onlineDemoIds, RIDER_GEO_DEMO_KEY),
+  ]);
+
+  for (const row of waitingRes.rows) {
+    const cell = ensureCell(row.lat, row.lng);
+    cell.waiting_orders += row.waiting_count;
+  }
+
+  let totalWaiting = 0;
+  let totalFree = 0;
+  const cells = Array.from(cellMap.entries()).map(([cell_id, c]) => {
+    totalWaiting += c.waiting_orders;
+    totalFree += c.free_capacity;
+    const surge = c.waiting_orders > c.free_capacity;
+    const level: 'green' | 'amber' | 'red' = surge
+      ? 'red'
+      : c.waiting_orders > 0 && c.free_capacity <= c.waiting_orders + 1
+      ? 'amber'
+      : 'green';
+    const lat0 = c.cx * HEATMAP_CELL_DEGREES;
+    const lng0 = c.cy * HEATMAP_CELL_DEGREES;
+    return {
+      cell_id,
+      bounds: [
+        [lat0, lng0],
+        [lat0 + HEATMAP_CELL_DEGREES, lng0 + HEATMAP_CELL_DEGREES],
+      ],
+      waiting_orders: c.waiting_orders,
+      free_capacity: c.free_capacity,
+      total_riders: c.total_riders,
+      surge,
+      level,
+    };
+  });
+
+  const globalSurge = totalWaiting > totalFree && totalWaiting > 0;
+  const surgeRadius = globalSurge
+    ? config.DISPATCH_SURGE_RADIUS_METERS
+    : config.DISPATCH_RADIUS_METERS;
+
+  return {
+    global_surge: globalSurge,
+    active_radius_m: surgeRadius,
+    cells,
+    surge_restaurants: waitingRes.rows.map((r) => ({
+      id: r.restaurant_id,
+      name: r.restaurant_name,
+      lat: r.lat,
+      lng: r.lng,
+      waiting_count: r.waiting_count,
+      radius_m: surgeRadius,
+    })),
+    timestamp: new Date().toISOString(),
+  };
+}
+
 export async function getOrderDispatchTrace(orderId: string) {
   const orderRes = await pool.query<{ id: string; status: string }>(
     `SELECT id, status FROM orders WHERE id = $1`,

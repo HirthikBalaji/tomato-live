@@ -239,6 +239,7 @@
         <span><span class="dot" style="background:#22c55e"></span>DELIVERED</span>
         <span><span class="dot" style="background:#ef4444"></span>CANCELLED</span>
       </div>
+      <button class="secondary" id="toggle-heatmap-btn">Heatmap: OFF</button>
       <button class="demo" id="run-demo-btn" disabled>Run demo</button>
       <button class="secondary" id="logout-btn">Logout</button>
     </div>
@@ -328,6 +329,8 @@
     const riderMarkers = new Map();
     const orderMarkers = new Map();
     const assignLines = new Map();
+    const heatmapLayer = L.layerGroup().addTo(map);
+    let heatmapEnabled = false;
 
     function shortId(id) {
       return id ? id.slice(0, 8) : '-';
@@ -652,6 +655,51 @@
       }
     }
 
+    async function refreshHeatmap() {
+      heatmapLayer.clearLayers();
+      if (!token || !heatmapEnabled) return;
+      try {
+        const res = await fetch('/api/admin/heatmap', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        const levelColors = { green: '#22c55e', amber: '#f59e0b', red: '#ef4444' };
+        for (const c of data.cells || []) {
+          const color = levelColors[c.level] || '#22c55e';
+          L.rectangle(c.bounds, {
+            color,
+            weight: 1,
+            fillColor: color,
+            fillOpacity: c.surge ? 0.28 : 0.14,
+          })
+            .bindTooltip(
+              makeTooltipNode(
+                `Zone ${c.cell_id} · wait ${c.waiting_orders} / free cap ${c.free_capacity}`
+              )
+            )
+            .addTo(heatmapLayer);
+        }
+        for (const sr of data.surge_restaurants || []) {
+          L.circle([sr.lat, sr.lng], {
+            radius: sr.radius_m || 5000,
+            color: data.global_surge ? '#ef4444' : '#f59e0b',
+            weight: 1.5,
+            dashArray: '6, 4',
+            fillOpacity: 0.04,
+          }).addTo(heatmapLayer);
+        }
+      } catch {}
+    }
+
+    document.getElementById('toggle-heatmap-btn').addEventListener('click', () => {
+      heatmapEnabled = !heatmapEnabled;
+      const btn = document.getElementById('toggle-heatmap-btn');
+      btn.textContent = heatmapEnabled ? 'Heatmap: ON' : 'Heatmap: OFF';
+      btn.style.background = heatmapEnabled ? '#166534' : '#334155';
+      refreshHeatmap();
+    });
+
     async function refreshDelayedOrders() {
       if (!token) return;
       const reason = document.getElementById('delay-filter').value;
@@ -752,6 +800,7 @@
         renderMetrics(snap.metrics);
         refreshDemoStatus();
         refreshDelayedOrders();
+        refreshHeatmap();
       });
 
       sse.addEventListener('restaurant_added', (e) => {
@@ -787,6 +836,7 @@
         renderMetrics(msg.metrics);
         refreshDemoStatus();
         refreshDelayedOrders();
+        refreshHeatmap();
       });
 
       sse.addEventListener('demo_status', (e) => {

@@ -145,4 +145,28 @@ describe('Ops Console Wow Features Integration Suite', () => {
     expect(html).toContain('spark-queue');
     expect(html).toContain('spark-tx');
   });
+
+  it('computes spatial supply-vs-demand heatmap cells and surge status in /api/admin/heatmap', async () => {
+    const admin = await createAdminActor();
+    await seedOrderInReady();
+
+    // Non-admin forbidden
+    const unauth = await fetch(`${baseUrl}/api/admin/heatmap`);
+    expect(unauth.status).toBe(401);
+
+    const res = await fetch(`${baseUrl}/api/admin/heatmap`, {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      global_surge: boolean;
+      active_radius_m: number;
+      cells: Array<{ waiting_orders: number; free_capacity: number; level: string; surge: boolean }>;
+      surge_restaurants: Array<{ waiting_count: number }>;
+    };
+    expect(body.global_surge).toBe(true);
+    expect(body.active_radius_m).toBe(10000);
+    expect(body.cells.some((c) => c.waiting_orders >= 1 && c.level === 'red')).toBe(true);
+    expect(body.surge_restaurants.length).toBeGreaterThanOrEqual(1);
+  });
 });

@@ -13,6 +13,7 @@ import {
   getOpsSnapshot,
   getOrderDispatchTrace,
   getPrometheusMetrics,
+  getSupplyDemandHeatmap,
   opsStreamBroker,
 } from './ops.service';
 
@@ -65,6 +66,18 @@ export async function opsRoutes(app: FastifyInstance) {
       },
     },
     async () => getGeoZoneSummary()
+  );
+
+  app.get(
+    '/api/admin/heatmap',
+    {
+      preHandler: [authenticate, requireRole('admin')],
+      schema: {
+        tags: ['ops', 'admin'],
+        summary: 'Get spatial supply-vs-demand heatmap cells and active surge radius rings',
+      },
+    },
+    async () => getSupplyDemandHeatmap()
   );
 
   app.get(
