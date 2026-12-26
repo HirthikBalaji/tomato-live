@@ -122,4 +122,27 @@ describe('Ops Console Wow Features Integration Suite', () => {
     expect(html).toContain('Delayed Order Triage');
     expect(html).toContain('delay-filter');
   });
+
+  it('includes live system_health telemetry in metrics and SVG sparklines in /ops', async () => {
+    const admin = await createAdminActor();
+    const res = await fetch(`${baseUrl}/api/admin/metrics`, {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      system_health: {
+        redis_ops_per_sec: number;
+        tx_retries: number;
+        sse_connections: number;
+      };
+    };
+    expect(typeof body.system_health.redis_ops_per_sec).toBe('number');
+    expect(typeof body.system_health.tx_retries).toBe('number');
+    expect(typeof body.system_health.sse_connections).toBe('number');
+
+    const html = await (await fetch(`${baseUrl}/ops`)).text();
+    expect(html).toContain('spark-redis');
+    expect(html).toContain('spark-queue');
+    expect(html).toContain('spark-tx');
+  });
 });

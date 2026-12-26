@@ -21,6 +21,17 @@ import {
   OpsFeedItem,
 } from './ops.events';
 
+export interface TelemetryPoint {
+  timestamp: string;
+  redis_ops_per_sec: number;
+  queue_depth: number;
+  tx_retries: number;
+  sse_connections: number;
+}
+
+const telemetryHistory: TelemetryPoint[] = [];
+const TELEMETRY_HISTORY_MAX = 30;
+
 export async function getAdminMetrics() {
   const [
     statusRes,
@@ -30,6 +41,7 @@ export async function getAdminMetrics() {
     queueCounts,
     onlineRealRiders,
     onlineDemoRiders,
+    redisOpsPerSec,
   ] = await Promise.all([
     pool.query<{ status: string; count: number }>(
       `SELECT status, count(*)::int AS count FROM orders GROUP BY status`
@@ -85,6 +97,7 @@ export async function getAdminMetrics() {
       Date.now() - config.RIDER_OFFLINE_SECONDS * 1000,
       '+inf'
     ),
+    getRedisOpsPerSec(),
   ]);
   const onlineRiders = onlineRealRiders + onlineDemoRiders;
 
@@ -101,6 +114,27 @@ export async function getAdminMetrics() {
   }
 
   const latRow = latencyRes.rows[0] ?? { p50_ms: 0, p95_ms: 0, sample_count: 0 };
+  const queueTotal =
+    (queueCounts.waiting ?? 0) +
+    (queueCounts.active ?? 0) +
+    (queueCounts.delayed ?? 0);
+  const nowIso = new Date().toISOString();
+  const systemHealth = {
+    redis_ops_per_sec: redisOpsPerSec,
+    tx_retries: getTxRetryCount(),
+    sse_connections: trackingBroker.getActiveSubscriptionCount(),
+  };
+
+  telemetryHistory.push({
+    timestamp: nowIso,
+    redis_ops_per_sec: systemHealth.redis_ops_per_sec,
+    queue_depth: queueTotal,
+    tx_retries: systemHealth.tx_retries,
+    sse_connections: systemHealth.sse_connections,
+  });
+  if (telemetryHistory.length > TELEMETRY_HISTORY_MAX) {
+    telemetryHistory.shift();
+  }
 
   return {
     orders_by_status: ordersByStatus,
@@ -109,10 +143,7 @@ export async function getAdminMetrics() {
       waiting: queueCounts.waiting ?? 0,
       active: queueCounts.active ?? 0,
       delayed: queueCounts.delayed ?? 0,
-      total:
-        (queueCounts.waiting ?? 0) +
-        (queueCounts.active ?? 0) +
-        (queueCounts.delayed ?? 0),
+      total: queueTotal,
     },
     time_to_offer: {
       p50_ms: latRow.p50_ms,
@@ -121,7 +152,8 @@ export async function getAdminMetrics() {
     },
     double_assignments: dupRes.rows[0]?.cnt ?? 0,
     capacity_violations: capRes.rows[0]?.cnt ?? 0,
-    timestamp: new Date().toISOString(),
+    system_health: systemHealth,
+    timestamp: nowIso,
   };
 }
 
@@ -338,6 +370,7 @@ export async function getOpsSnapshot() {
     orders: ordersRes.rows,
     feed,
     metrics,
+    telemetry_history: [...telemetryHistory],
     timestamp: new Date().toISOString(),
   };
 }

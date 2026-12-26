@@ -258,6 +258,20 @@
           <div class="metric"><div class="k">Active/Total</div><div class="v" id="m-orders">0</div></div>
         </div>
         <div class="status-row" id="m-statuses"></div>
+        <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:8px;">
+          <div class="metric">
+            <div class="k">Redis ops/s <b id="sh-redis" style="color:#38bdf8">0</b></div>
+            <svg id="spark-redis" viewBox="0 0 100 26" style="width:100%;height:26px;display:block;margin-top:2px;"></svg>
+          </div>
+          <div class="metric">
+            <div class="k">Queue depth <b id="sh-queue" style="color:#f59e0b">0</b></div>
+            <svg id="spark-queue" viewBox="0 0 100 26" style="width:100%;height:26px;display:block;margin-top:2px;"></svg>
+          </div>
+          <div class="metric">
+            <div class="k">TX retry / SSE <b id="sh-tx" style="color:#a855f7">0/0</b></div>
+            <svg id="spark-tx" viewBox="0 0 100 26" style="width:100%;height:26px;display:block;margin-top:2px;"></svg>
+          </div>
+        </div>
       </div>
 
       <div class="section">
@@ -430,12 +444,54 @@
       }
     }
 
+    const sparkHistory = [];
+
+    function drawSparkline(svgId, values, color) {
+      const svg = document.getElementById(svgId);
+      if (!svg) return;
+      svg.replaceChildren();
+      if (!values.length) return;
+      const maxVal = Math.max(1, ...values);
+      const minVal = Math.min(0, ...values);
+      const span = Math.max(1, maxVal - minVal);
+      const pts = values.map((v, idx) => {
+        const x = values.length === 1 ? 100 : (idx / (values.length - 1)) * 100;
+        const y = 24 - ((v - minVal) / span) * 20;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      }).join(' ');
+      const poly = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
+      poly.setAttribute('fill', 'none');
+      poly.setAttribute('stroke', color);
+      poly.setAttribute('stroke-width', '1.8');
+      poly.setAttribute('points', pts);
+      svg.appendChild(poly);
+    }
+
+    function pushTelemetryPoint(pt) {
+      if (!pt) return;
+      sparkHistory.push(pt);
+      while (sparkHistory.length > 30) sparkHistory.shift();
+      drawSparkline('spark-redis', sparkHistory.map((p) => p.redis_ops_per_sec || 0), '#38bdf8');
+      drawSparkline('spark-queue', sparkHistory.map((p) => p.queue_depth || 0), '#f59e0b');
+      drawSparkline('spark-tx', sparkHistory.map((p) => p.tx_retries || 0), '#a855f7');
+    }
+
     function renderMetrics(m) {
       if (!m) return;
       document.getElementById('m-online').textContent = String(m.online_riders ?? 0);
       document.getElementById('m-queue').textContent = String(m.queue_depth?.total ?? 0);
       document.getElementById('m-latency').textContent =
         `${m.time_to_offer?.p50_ms ?? 0} / ${m.time_to_offer?.p95_ms ?? 0} ms`;
+
+      const sh = m.system_health || {};
+      document.getElementById('sh-redis').textContent = String(sh.redis_ops_per_sec ?? 0);
+      document.getElementById('sh-queue').textContent = String(m.queue_depth?.total ?? 0);
+      document.getElementById('sh-tx').textContent = `${sh.tx_retries ?? 0}/${sh.sse_connections ?? 0}`;
+      pushTelemetryPoint({
+        redis_ops_per_sec: sh.redis_ops_per_sec ?? 0,
+        queue_depth: m.queue_depth?.total ?? 0,
+        tx_retries: sh.tx_retries ?? 0,
+      });
 
       const dup = m.double_assignments ?? 0;
       const cap = m.capacity_violations ?? 0;
@@ -689,6 +745,10 @@
         const feedEl = document.getElementById('feed');
         feedEl.replaceChildren();
         (snap.feed || []).forEach((ev) => prependFeedItem(ev, true));
+        sparkHistory.length = 0;
+        if (Array.isArray(snap.telemetry_history)) {
+          snap.telemetry_history.forEach((pt) => sparkHistory.push(pt));
+        }
         renderMetrics(snap.metrics);
         refreshDemoStatus();
         refreshDelayedOrders();
