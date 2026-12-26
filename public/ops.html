@@ -241,6 +241,9 @@
       </div>
       <button class="secondary" id="toggle-heatmap-btn">Heatmap: OFF</button>
       <button class="demo" id="run-demo-btn" disabled>Run demo</button>
+      <button class="secondary" id="chaos-blackout-btn" title="Silence 50% of demo riders">Blackout 50%</button>
+      <button class="secondary" id="chaos-surge-btn" title="Inject 8 READY demo orders">Surge Burst</button>
+      <button class="secondary" id="chaos-race-btn" title="Run concurrent accept race check">Accept Race</button>
       <button class="secondary" id="logout-btn">Logout</button>
     </div>
   </header>
@@ -1036,6 +1039,25 @@
         ansEl.textContent = 'Copilot request failed.';
       }
     });
+
+    async function runChaos(action) {
+      if (!token) return;
+      const badge = document.getElementById('demo-badge');
+      badge.textContent = `Chaos: ${action}...`;
+      const res = await fetch('/api/admin/demo/chaos', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ action }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        badge.textContent = data.message || `Chaos ${action} OK (dup=${data.double_assignments ?? 0})`;
+      }
+    }
+
+    document.getElementById('chaos-blackout-btn').addEventListener('click', () => runChaos('blackout_riders'));
+    document.getElementById('chaos-surge-btn').addEventListener('click', () => runChaos('surge_burst'));
+    document.getElementById('chaos-race-btn').addEventListener('click', () => runChaos('accept_race'));
 
     document.getElementById('run-demo-btn').addEventListener('click', async () => {
       const btn = document.getElementById('run-demo-btn');

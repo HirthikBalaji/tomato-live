@@ -273,4 +273,59 @@ describe('Ops Console Wow Features Integration Suite', () => {
     expect(body.referenced_order_ids).toContain(order.id);
     expect(body.metrics_snapshot.double_assignments).toBe(0);
   });
+
+  it('isolates Chaos Switchboard actions to demo actors/orders and maintains 0 violations', async () => {
+    const admin = await createAdminActor();
+    // Create a REAL order and rider to prove chaos does not touch real actors
+    const realActorsRes = await fetch(`${baseUrl}/api/eval/actors`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        riders: 1,
+        restaurants: 0,
+        customers: 0,
+        near: { lat: 12.9716, lng: 77.5946 },
+        rider_capacity: 2,
+      }),
+    });
+    const realRider = ((await realActorsRes.json()) as { riders: Array<{ id: string; token: string }> })
+      .riders[0];
+    await fetch(`${baseUrl}/api/riders/${realRider.id}/location`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${realRider.token}` },
+      body: JSON.stringify({ lat: 12.9716, lng: 77.5946 }),
+    });
+
+    const surgeRes = await fetch(`${baseUrl}/api/admin/demo/chaos`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+      body: JSON.stringify({ action: 'surge_burst' }),
+    });
+    expect(surgeRes.status).toBe(200);
+    expect((await surgeRes.json() as { orders_created: number }).orders_created).toBe(8);
+
+    const raceRes = await fetch(`${baseUrl}/api/admin/demo/chaos`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+      body: JSON.stringify({ action: 'accept_race' }),
+    });
+    expect(raceRes.status).toBe(200);
+    const raceBody = (await raceRes.json()) as {
+      double_assignments: number;
+      capacity_violations: number;
+    };
+    expect(raceBody.double_assignments).toBe(0);
+    expect(raceBody.capacity_violations).toBe(0);
+
+    const blackoutRes = await fetch(`${baseUrl}/api/admin/demo/chaos`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+      body: JSON.stringify({ action: 'blackout_riders' }),
+    });
+    expect(blackoutRes.status).toBe(200);
+
+    // Real rider was untouched by demo chaos
+    const realScore = await redis.zscore('riders:last_seen', realRider.id);
+    expect(realScore).not.toBeNull();
+  });
 });

@@ -6,7 +6,12 @@ import { authenticate, authenticateSse, requireRole } from '../auth/auth.service
 import { AppError } from '../../errors';
 import { pool } from '../../db/pool';
 import { enqueueOrderDispatch } from '../dispatch/dispatch.queue';
-import { getDemoStatus, startDemoRun, stopDemoRun } from './demo.service';
+import {
+  getDemoStatus,
+  startDemoRun,
+  stopDemoRun,
+  triggerDemoChaos,
+} from './demo.service';
 import { askOpsCopilot } from './ops.copilot';
 import {
   getAdminMetrics,
@@ -26,6 +31,10 @@ const orderTraceParamsSchema = z.object({
 const opsAskBodySchema = z.object({
   question: z.string().min(1).max(1000),
   order_id: z.string().uuid().optional(),
+});
+
+const chaosBodySchema = z.object({
+  action: z.enum(['blackout_riders', 'surge_burst', 'accept_race']),
 });
 
 export async function opsRoutes(app: FastifyInstance) {
@@ -174,6 +183,21 @@ export async function opsRoutes(app: FastifyInstance) {
     async (_req, reply) => {
       const status = await startDemoRun(app);
       return reply.status(202).send(status);
+    }
+  );
+
+  app.post(
+    '/api/admin/demo/chaos',
+    {
+      preHandler: [authenticate, requireRole('admin')],
+      schema: {
+        tags: ['ops', 'admin'],
+        summary: 'Trigger demo-isolated fault injection (blackout_riders, surge_burst, accept_race)',
+      },
+    },
+    async (req) => {
+      const body = chaosBodySchema.parse(req.body);
+      return triggerDemoChaos(body.action);
     }
   );
 

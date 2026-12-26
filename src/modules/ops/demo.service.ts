@@ -2,10 +2,15 @@ import crypto from 'node:crypto';
 import { setMaxListeners } from 'node:events';
 import { FastifyInstance } from 'fastify';
 import { config } from '../../config';
-import { withTx } from '../../db/pool';
+import { pool, withTx } from '../../db/pool';
 import { AppError } from '../../errors';
+import { redis } from '../../redis/client';
 import { signToken } from '../auth/auth.service';
+import { enqueueOrderDispatch } from '../dispatch/dispatch.queue';
+import { acceptRiderOffer, setRiderAvailability } from '../riders/riders.service';
+import { RIDER_LAST_SEEN_DEMO_KEY } from '../tracking/pubsub';
 import { publishOpsEventAsync } from './ops.events';
+import { getAdminMetrics } from './ops.service';
 
 export interface DemoStatus {
   running: boolean;
@@ -70,6 +75,179 @@ export async function stopDemoRun(): Promise<void> {
   if (activePromise) {
     await activePromise.catch(() => {});
   }
+}
+
+export type ChaosAction = 'blackout_riders' | 'surge_burst' | 'accept_race';
+
+export async function triggerDemoChaos(action: ChaosAction) {
+  if (action === 'blackout_riders') {
+    const demoRiderIds = await redis.zrange(RIDER_LAST_SEEN_DEMO_KEY, 0, -1);
+    const dbDemoRiders =
+      demoRiderIds.length > 0
+        ? demoRiderIds
+        : (
+            await pool.query<{ id: string }>(
+              `SELECT id FROM riders WHERE is_demo = true AND availability = 'AVAILABLE' LIMIT 20`
+            )
+          ).rows.map((r) => r.id);
+
+    const targetIds = dbDemoRiders.slice(
+      0,
+      dbDemoRiders.length > 0 ? Math.max(1, Math.floor(dbDemoRiders.length / 2)) : 0
+    );
+    for (const rid of targetIds) {
+      await setRiderAvailability(rid, 'OFFLINE', true).catch(() => {});
+    }
+    publishOpsEventAsync({
+      type: 'chaos_event',
+      action,
+      affected: targetIds.length,
+      timestamp: new Date().toISOString(),
+    });
+    return {
+      ok: true,
+      action,
+      affected_riders: targetIds.length,
+      message: `Silenced ${targetIds.length} demo rider(s) to OFFLINE`,
+    };
+  }
+
+  // Ensure a demo customer + demo restaurant exist for surge_burst / accept_race
+  const actors = await withTx(async (client) => {
+    const restRes = await client.query<{ id: string; lat: number; lng: number }>(
+      `SELECT r.id, r.lat, r.lng
+       FROM restaurants r
+       JOIN users u ON u.id = r.id
+       WHERE u.is_demo = true
+       ORDER BY r.created_at DESC
+       LIMIT 1`
+    );
+    let restaurant = restRes.rows[0];
+    if (!restaurant) {
+      const uidRes = await client.query<{ id: string }>(
+        `INSERT INTO users (role, name, is_demo) VALUES ('restaurant', 'Chaos Kitchen', true) RETURNING id`
+      );
+      const rid = uidRes.rows[0].id;
+      await client.query(
+        `INSERT INTO restaurants (id, name, lat, lng, default_prep_seconds)
+         VALUES ($1, 'Chaos Kitchen', 12.9716, 77.5946, 60)`,
+        [rid]
+      );
+      restaurant = { id: rid, lat: 12.9716, lng: 77.5946 };
+    }
+
+    const custRes = await client.query<{ id: string }>(
+      `SELECT id FROM users WHERE role = 'customer' AND is_demo = true LIMIT 1`
+    );
+    let customerId = custRes.rows[0]?.id;
+    if (!customerId) {
+      const cidRes = await client.query<{ id: string }>(
+        `INSERT INTO users (role, name, is_demo) VALUES ('customer', 'Chaos Customer', true) RETURNING id`
+      );
+      customerId = cidRes.rows[0].id;
+    }
+
+    return { restaurant, customerId };
+  });
+
+  if (action === 'surge_burst') {
+    const createdIds: string[] = [];
+    for (let i = 0; i < 8; i++) {
+      const dLat = actors.restaurant.lat + ((i % 4) - 1.5) * 0.004;
+      const dLng = actors.restaurant.lng + (Math.floor(i / 4) - 0.5) * 0.004;
+      const ins = await pool.query<{ id: string }>(
+        `INSERT INTO orders (
+           customer_id, restaurant_id, is_demo, status, payment_status,
+           items, total, delivery_lat, delivery_lng, prep_seconds, ready_at, paid_at, accepted_at
+         )
+         VALUES ($1, $2, true, 'READY', 'SUCCEEDED', '[{"name":"Surge Meal","quantity":1,"unit_price":250}]'::jsonb, 250, $3, $4, 30, now(), now(), now())
+         RETURNING id`,
+        [actors.customerId, actors.restaurant.id, dLat, dLng]
+      );
+      const oid = ins.rows[0].id;
+      createdIds.push(oid);
+      publishOpsEventAsync({
+        type: 'order_status',
+        order_id: oid,
+        status: 'READY',
+        restaurant_id: actors.restaurant.id,
+        rider_id: null,
+        restaurant_lat: actors.restaurant.lat,
+        restaurant_lng: actors.restaurant.lng,
+        delivery_lat: dLat,
+        delivery_lng: dLng,
+        timestamp: new Date().toISOString(),
+      });
+      await enqueueOrderDispatch(oid);
+    }
+    return {
+      ok: true,
+      action,
+      orders_created: createdIds.length,
+      message: `Injected ${createdIds.length} READY demo surge orders`,
+    };
+  }
+
+  // accept_race: verify concurrent accepts against one demo offer produce <= 1 winner & 0 invariant violations
+  let riderRow = (
+    await pool.query<{ id: string }>(
+      `SELECT id FROM riders WHERE is_demo = true AND availability = 'AVAILABLE' AND load < capacity LIMIT 1`
+    )
+  ).rows[0];
+  if (!riderRow) {
+    const uidRes = await pool.query<{ id: string }>(
+      `INSERT INTO users (role, name, is_demo) VALUES ('rider', 'Chaos Rider', true) RETURNING id`
+    );
+    const rid = uidRes.rows[0].id;
+    await pool.query(
+      `INSERT INTO riders (id, name, capacity, load, is_demo) VALUES ($1, 'Chaos Rider', 2, 0, true)`,
+      [rid]
+    );
+    riderRow = { id: rid };
+  }
+
+  const raceData = await withTx(async (client) => {
+    const ordRes = await client.query<{ id: string }>(
+      `INSERT INTO orders (
+         customer_id, restaurant_id, is_demo, status, payment_status,
+         items, total, delivery_lat, delivery_lng, prep_seconds, ready_at, paid_at, accepted_at
+       )
+       VALUES ($1, $2, true, 'READY', 'SUCCEEDED', '[{"name":"Race Order","quantity":1,"unit_price":300}]'::jsonb, 300, $3, $4, 30, now(), now(), now())
+       RETURNING id`,
+      [actors.customerId, actors.restaurant.id, actors.restaurant.lat + 0.004, actors.restaurant.lng + 0.004]
+    );
+    const orderId = ordRes.rows[0].id;
+    await client.query(`UPDATE riders SET load = load + 1 WHERE id = $1 AND load < capacity`, [
+      riderRow.id,
+    ]);
+    const offRes = await client.query<{ id: string }>(
+      `INSERT INTO offers (order_id, rider_id, status, expires_at)
+       VALUES ($1, $2, 'PENDING', now() + interval '30 seconds')
+       RETURNING id`,
+      [orderId, riderRow.id]
+    );
+    return { orderId, offerId: offRes.rows[0].id };
+  });
+
+  const outcomes = await Promise.allSettled([
+    acceptRiderOffer(riderRow.id, raceData.offerId),
+    acceptRiderOffer(riderRow.id, raceData.offerId),
+    acceptRiderOffer(riderRow.id, raceData.offerId),
+    enqueueOrderDispatch(raceData.orderId),
+  ]);
+  const fulfilled = outcomes.filter((o) => o.status === 'fulfilled').length;
+  const metrics = await getAdminMetrics();
+
+  return {
+    ok: true,
+    action,
+    order_id: raceData.orderId,
+    offer_id: raceData.offerId,
+    concurrent_calls: outcomes.length,
+    fulfilled,
+    double_assignments: metrics.double_assignments,
+    capacity_violations: metrics.capacity_violations,
+  };
 }
 
 export async function startDemoRun(app: FastifyInstance): Promise<DemoStatus> {
