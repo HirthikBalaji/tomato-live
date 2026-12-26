@@ -1,4 +1,5 @@
 import { Queue } from 'bullmq';
+import Redis from 'ioredis';
 import { createBullConnection } from '../../redis/client';
 
 export const DISPATCH_QUEUE_NAME = 'tomato-dispatch';
@@ -17,11 +18,13 @@ export interface CapacityFreedJob {
 }
 
 let queueInstance: Queue | null = null;
+let queueConn: Redis | null = null;
 
 export function getDispatchQueue(): Queue {
   if (!queueInstance) {
+    queueConn = createBullConnection();
     queueInstance = new Queue(DISPATCH_QUEUE_NAME, {
-      connection: createBullConnection(),
+      connection: queueConn,
       defaultJobOptions: {
         removeOnComplete: true,
         removeOnFail: 200,
@@ -35,6 +38,10 @@ export async function closeDispatchQueue(): Promise<void> {
   if (queueInstance) {
     await queueInstance.close();
     queueInstance = null;
+  }
+  if (queueConn) {
+    await queueConn.quit().catch(() => {});
+    queueConn = null;
   }
 }
 

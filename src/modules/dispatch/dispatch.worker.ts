@@ -3,6 +3,7 @@ import { config, getOfferTtlMs } from '../../config';
 import { pool, withTxRetry } from '../../db/pool';
 import { createBullConnection, redis } from '../../redis/client';
 import { sweepOfflineRiders } from '../riders/riders.service';
+import { haversineMeters, LatLng } from '../tracking/eta.service';
 import { RIDER_GEO_KEY, RIDER_LAST_SEEN_KEY } from '../tracking/pubsub';
 import {
   CapacityFreedJob,
@@ -12,6 +13,138 @@ import {
   enqueueOrderDispatch,
   ExpireOfferJob,
 } from './dispatch.queue';
+
+const BATCH_MAX_PICKUP_METERS = 1500;
+const BATCH_MAX_DROP_METERS = 2000;
+const BATCH_MAX_DETOUR_METERS = 2500;
+
+export function isBatchCompatible(
+  existingPickup: LatLng,
+  existingDrop: LatLng,
+  newPickup: LatLng,
+  newDrop: LatLng
+): boolean {
+  const pickupDist = haversineMeters(existingPickup, newPickup);
+  const dropDist = haversineMeters(existingDrop, newDrop);
+  if (pickupDist > BATCH_MAX_PICKUP_METERS || dropDist > BATCH_MAX_DROP_METERS) {
+    return false;
+  }
+
+  // Compare direct routes vs batched route: existingPickup -> newPickup -> existingDrop -> newDrop
+  const separateDist =
+    haversineMeters(existingPickup, existingDrop) +
+    haversineMeters(newPickup, newDrop);
+  const batchedDist =
+    pickupDist +
+    haversineMeters(newPickup, existingDrop) +
+    dropDist;
+  const detour = batchedDist - separateDist;
+  return detour <= BATCH_MAX_DETOUR_METERS;
+}
+
+export async function isSurgeCondition(onlineRiderIds: string[]): Promise<boolean> {
+  const waitingRes = await pool.query<{ cnt: string }>(
+    `SELECT count(*)::text AS cnt
+     FROM orders o
+     WHERE o.status = 'READY'
+       AND o.rider_id IS NULL
+       AND NOT EXISTS (
+         SELECT 1 FROM offers f WHERE f.order_id = o.id AND f.status = 'PENDING'
+       )`
+  );
+  const waitingCount = Number(waitingRes.rows[0]?.cnt ?? 0);
+  if (waitingCount === 0) return false;
+
+  if (onlineRiderIds.length === 0) return true;
+
+  const freeRes = await pool.query<{ cnt: string }>(
+    `SELECT count(*)::text AS cnt
+     FROM riders
+     WHERE id = ANY($1::uuid[]) AND load < capacity`,
+    [onlineRiderIds]
+  );
+  const freeRiders = Number(freeRes.rows[0]?.cnt ?? 0);
+  return waitingCount > freeRiders;
+}
+
+async function rankCandidates(
+  nearbyRiderIds: string[],
+  orderPickup: LatLng,
+  orderDrop: LatLng
+): Promise<string[]> {
+  if (nearbyRiderIds.length === 0) return [];
+
+  const ridersRes = await pool.query<{
+    id: string;
+    load: number;
+    capacity: number;
+  }>(
+    `SELECT id, load, capacity
+     FROM riders
+     WHERE id = ANY($1::uuid[]) AND load < capacity`,
+    [nearbyRiderIds]
+  );
+
+  const riderMap = new Map(ridersRes.rows.map((r) => [r.id, r]));
+  const loadedIds = ridersRes.rows.filter((r) => r.load > 0).map((r) => r.id);
+
+  const activeByRider = new Map<
+    string,
+    Array<{ pickup: LatLng; drop: LatLng }>
+  >();
+
+  if (loadedIds.length > 0) {
+    const activeRes = await pool.query<{
+      rider_id: string;
+      r_lat: number;
+      r_lng: number;
+      d_lat: number;
+      d_lng: number;
+    }>(
+      `SELECT f.rider_id, rest.lat AS r_lat, rest.lng AS r_lng,
+              o.delivery_lat AS d_lat, o.delivery_lng AS d_lng
+       FROM offers f
+       JOIN orders o ON o.id = f.order_id
+       JOIN restaurants rest ON rest.id = o.restaurant_id
+       WHERE f.rider_id = ANY($1::uuid[])
+         AND (f.status = 'PENDING' OR (f.status = 'ACCEPTED' AND o.status IN ('READY', 'PICKED_UP')))`,
+      [loadedIds]
+    );
+
+    for (const row of activeRes.rows) {
+      const list = activeByRider.get(row.rider_id) ?? [];
+      list.push({
+        pickup: { lat: row.r_lat, lng: row.r_lng },
+        drop: { lat: row.d_lat, lng: row.d_lng },
+      });
+      activeByRider.set(row.rider_id, list);
+    }
+  }
+
+  const idleTier: string[] = [];
+  const batchTier: string[] = [];
+
+  for (const rid of nearbyRiderIds) {
+    const rider = riderMap.get(rid);
+    if (!rider) continue;
+    if (rider.load === 0) {
+      idleTier.push(rid);
+      continue;
+    }
+
+    const activeOrders = activeByRider.get(rid) ?? [];
+    const compatible =
+      activeOrders.length > 0 &&
+      activeOrders.every((ao) =>
+        isBatchCompatible(ao.pickup, ao.drop, orderPickup, orderDrop)
+      );
+    if (compatible) {
+      batchTier.push(rid);
+    }
+  }
+
+  return [...idleTier, ...batchTier];
+}
 
 export async function findNearbyOnlineRiders(
   lat: number,
@@ -57,10 +190,13 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
     status: string;
     rider_id: string | null;
     dispatch_attempts: number;
+    delivery_lat: number;
+    delivery_lng: number;
     restaurant_lat: number;
     restaurant_lng: number;
   }>(
     `SELECT o.id, o.status, o.rider_id, o.dispatch_attempts,
+            o.delivery_lat, o.delivery_lng,
             r.lat AS restaurant_lat, r.lng AS restaurant_lng
      FROM orders o
      JOIN restaurants r ON r.id = o.restaurant_id
@@ -84,13 +220,32 @@ export async function dispatchOrder(orderId: string): Promise<string | null> {
   );
   const excludedSet = new Set(exclRes.rows.map((r) => r.rider_id));
 
-  const nearbyRiders = await findNearbyOnlineRiders(
+  // Normal search radius; widen to surge radius when waiting orders outnumber free riders
+  const normalRiders = await findNearbyOnlineRiders(
     orderInfo.restaurant_lat,
     orderInfo.restaurant_lng,
     config.DISPATCH_RADIUS_METERS
   );
+  const surge = await isSurgeCondition(normalRiders);
+  const searchRadius = surge
+    ? config.DISPATCH_SURGE_RADIUS_METERS
+    : config.DISPATCH_RADIUS_METERS;
 
-  const candidates = nearbyRiders.filter((rid) => !excludedSet.has(rid));
+  const nearbyRiders =
+    searchRadius === config.DISPATCH_RADIUS_METERS
+      ? normalRiders
+      : await findNearbyOnlineRiders(
+          orderInfo.restaurant_lat,
+          orderInfo.restaurant_lng,
+          searchRadius
+        );
+
+  const unexcluded = nearbyRiders.filter((rid) => !excludedSet.has(rid));
+  const candidates = await rankCandidates(
+    unexcluded,
+    { lat: orderInfo.restaurant_lat, lng: orderInfo.restaurant_lng },
+    { lat: orderInfo.delivery_lat, lng: orderInfo.delivery_lng }
+  );
   const ttlMs = getOfferTtlMs();
   const ttlSeconds = ttlMs / 1000;
 
@@ -367,6 +522,7 @@ export function startDispatchWorker(options?: {
   sweeperIntervalMs?: number;
   concurrency?: number;
 }): DispatchRuntime {
+  const workerConn = createBullConnection();
   const worker = new Worker(
     DISPATCH_QUEUE_NAME,
     async (job: Job) => {
@@ -382,7 +538,7 @@ export function startDispatchWorker(options?: {
       }
     },
     {
-      connection: createBullConnection(),
+      connection: workerConn,
       concurrency: options?.concurrency ?? 10,
     }
   );
@@ -406,6 +562,7 @@ export function startDispatchWorker(options?: {
     stop: async () => {
       clearInterval(timer);
       await worker.close();
+      await workerConn.quit().catch(() => {});
     },
   };
 }

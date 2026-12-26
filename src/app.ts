@@ -1,8 +1,10 @@
 import Fastify, { FastifyInstance } from 'fastify';
+import rateLimit from '@fastify/rate-limit';
 import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
 import { config } from './config';
 import { AppError, registerErrorHandlers } from './errors';
+import { extractBearerToken, verifyToken } from './modules/auth/auth.service';
 import { authRoutes } from './modules/auth/auth.routes';
 import { evalRoutes } from './modules/eval/eval.routes';
 import { orderRoutes } from './modules/orders/orders.routes';
@@ -10,8 +12,12 @@ import { paymentRoutes } from './modules/payments/payments.routes';
 import { riderRoutes } from './modules/riders/riders.routes';
 import { supportRoutes } from './modules/support/support.routes';
 import { trackingRoutes } from './modules/tracking/tracking.routes';
+import { redis } from './redis/client';
 
-export async function buildApp(options?: { logger?: boolean }): Promise<FastifyInstance> {
+export async function buildApp(options?: {
+  logger?: boolean;
+  rateLimitMax?: number;
+}): Promise<FastifyInstance> {
   const app = Fastify({
     logger: options?.logger ?? config.NODE_ENV !== 'test',
   });
@@ -41,6 +47,30 @@ export async function buildApp(options?: { logger?: boolean }): Promise<FastifyI
   );
 
   registerErrorHandlers(app);
+
+  await app.register(rateLimit, {
+    max: options?.rateLimitMax ?? config.RATE_LIMIT_MAX_PER_MIN,
+    timeWindow: '1 minute',
+    redis,
+    allowList: (req) =>
+      req.url === '/health' || req.url.startsWith('/docs'),
+    keyGenerator: (req) => {
+      try {
+        const token = extractBearerToken(req, true);
+        const user = verifyToken(token);
+        return `actor:${user.role}:${user.sub}`;
+      } catch {
+        return `ip:${req.ip}`;
+      }
+    },
+    errorResponseBuilder: (_req, context) =>
+      new AppError(
+        context.statusCode,
+        'RATE_LIMITED',
+        `Rate limit exceeded, retry in ${Math.ceil(context.ttl / 1000)}s`,
+        { max: context.max, ttl_ms: context.ttl }
+      ),
+  });
 
   await app.register(swagger, {
     openapi: {
